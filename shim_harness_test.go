@@ -514,6 +514,23 @@ func shimTrackedText(t *testing.T) string {
 	return string(b)
 }
 
+// shimCommittedText reads the shim as HEAD holds it, with replace refs off. The
+// tests that run the real check-gh-shim in place deploy this, not the working file:
+// the command compares the deployed gh with HEAD's blob, so a deployed working copy
+// would turn them red on any uncommitted edit to shim/gh, whatever they are about.
+func shimCommittedText(t *testing.T) string {
+	t.Helper()
+	gitBin := shimMustLook(t, "git")
+	cmd := exec.Command(gitBin, "--no-replace-objects", "cat-file", "blob", "HEAD:./gh")
+	cmd.Dir = filepath.Dir(shimTrackedPath(t))
+	cmd.Env = []string{"PATH=" + filepath.Dir(gitBin) + ":/usr/bin:/bin", "HOME=" + t.TempDir(), "GIT_CONFIG_NOSYSTEM=1"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("read HEAD's %s: %v", shimRel, err)
+	}
+	return string(out)
+}
+
 // shimEdit applies each replacement once. A replacement whose anchor is absent
 // fails the test: a control that mutated nothing would pass for the wrong
 // reason.
