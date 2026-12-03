@@ -37,6 +37,7 @@ Flat `package main` at the repo root. No `cmd/`, no `internal/`, no subpackages.
 | `.githooks/pre-commit` | Secret scan of the staged change, failing closed: an unreadable staged set (a plain `git diff --cached` preflight), a missing `gitleaks`, a scan error, a finding, **or an `ERR`-level line on gitleaks' stderr even at exit 0** all refuse the commit; only exit 0 and no `ERR` line passes. ⛔ **The stderr check is load-bearing — do not remove it as redundant.** gitleaks 8.30.1 logs a failure of its own git step (measured: `GIT_INDEX_FILE=/dev/null`) at `ERR` and still exits 0 with `no leaks found`, so its exit status alone reads an unscanned change as clean. ⚠ **Per-clone and locally bypassable, and `git commit` only** — `just hooks` installs a *copy* into the clone's git hooks dir (never committed, so it does not travel with a clone), a later edit to `.githooks/pre-commit` needs a re-run, and `git commit --no-verify` skips it. A velocity aid, not a boundary; CI does not run the scan, so no CI layer backs it. Needs `gitleaks` on `PATH` (8.30.1 measured). `precommit_hook_test.go` pins the decision logic with stub `git`/`gitleaks` in the default gate; it does not run a real gitleaks |
 | `.githooks/gitleaks-tree.toml` | Config for `just secret-scan`'s tree half only (explicit `-c`, never auto-loaded): default rules plus an allowlist of `^\.claude/worktrees/` so sibling worktrees do not produce false hits. Deliberately not a root `.gitleaks.toml`, which gitleaks would load for every scan, the hook included |
 | `shim/gh` | The `gh` shim for agent sessions: a POSIX `#!/bin/sh` script, run in place by the tests and deployed by hand (not by any recipe). It resolves the session's repository from the harness process (`CLAUDE_PID` → `lsof` cwd → the clone's `origin`), mints through `sigil-helper token --landing`, and `exec`s the real `gh` with the token in that one child's environment. It is a control on a trust boundary and a **control surface**: review a change to it as one, and widen narrowly. Invariants and traps are in *The `gh` shim*, below |
+| `shim/check-gh-shim` | S7's one command (spec R-28): a POSIX `#!/bin/sh` script, run in place, that checks the deployed `gh` against HEAD's committed `shim/gh` by git object id (the same bytes, as `git hash-object` names them), runs the pin canary and the login check through it. Usage `check-gh-shim <owner/repo> <clone-path>`; exit 0 pass, 1 fail, 2 inconclusive. A **control surface**, like the shim. See *`check-gh-shim`*, below. Tests: `shim_check_test.go` |
 | `shim_*_test.go` | The shim's tests (`package main_test`). `shim_harness_test.go` builds a fixture per test: fakes for `sigil-helper`, the real `gh` and (on Linux) `lsof`, a fake harness process, and a PATH and environment built from scratch. `shim_static_test.go` is the lexical check of R-14 over the script's text, with its 20 seeded copies; `shim_secret_test.go` holds the three *macOS runtime* tests |
 | **Control surfaces** | `.githooks/`, `.githooks/gitleaks-tree.toml` and `.gitleaksignore` decide what the secret scan sees or suppresses; `.github/**`, the justfile's `ci`/`check`/`test`/`vet`/`fmt-check` recipes and the `go` line in `go.mod` decide what CI checks, because under `pull_request` a PR's own workflow and justfile define its check. A change to any of them is a change to a control: review it as one, and widen narrowly (never disable) |
 
@@ -501,6 +502,103 @@ Not wired into any session until a hand deploy; the spec is `docs/specs/lead-ses
   instead of running git with an injected `GIT_DIR` in place.
 - **The Linux fake `lsof` in `shim_harness_test.go` is checked on macOS only through a `/proc`-like
   fixture** (`shim_lsof_fake_test.go`). CI's ubuntu job is the only run against the real `/proc`.
+
+## `check-gh-shim` (`shim/check-gh-shim`) — S7's one command
+
+Invocation, pinned by T7 (plan D16; T8 and the monthly run call it this way):
+`shim/check-gh-shim <owner/repo> <clone-path>`, both positional. `<clone-path>` is a clone of a
+**different** repository, and the command runs from a working directory inside it. Exit 0 pass,
+1 fail, 2 inconclusive; a non-zero exit puts one line `check-gh-shim: <check>: <reason>` on stderr,
+`<check>` being `preconditions`, `byte-compare`, `pin-canary` or `login-check`. A wrong argument
+shape is `preconditions` with the usage text, exit 2. ⚠ **Invoke it by absolute path:** it runs from
+inside another repository's clone. The script never changes directory and finds its reference (`gh`)
+from `$0` as invoked (measured 2026-12-03 with a stub script: `$0` is the path as given, relative
+when invoked relative, and a relative path that resolves from the working directory still works). The
+hazard is a relative path written against another directory, such as the lead's checkout: it does not
+resolve from inside the clone, so the command does not start.
+
+- **Order is the contract:** preconditions (2) → byte-compare → pin-canary → login-check, and a later
+  check never runs when an earlier one did not pass. Preconditions are read as **conditions that must
+  hold** (D19): the given clone's origin must resolve to a repository other than the expected one
+  (compared case-insensitively) and the working directory must be inside the given clone. Both
+  precede any shim call, so a refused run mints nothing.
+- **It holds no token and prints none.** It never echoes the shim's output; a mismatch reports a
+  reason, not the text. The shared seeded control (a copy that prints the token on stdout or stderr)
+  is in `shim_check_test.go`.
+- **The canary decides on the call's whole output:** exit 0 and stdout exactly the expected
+  repository and one newline. The record's minted line (stamped at or after the start, expected
+  repository) only corroborates; it never passes a call by itself. A record path that is a symlink or
+  not a regular file is **no corroboration and fails `pin-canary`**: the shim refuses to write one
+  (`not_regular`), so a line found there was not written by the shim. The start's clock reading must be
+  a UTC date-and-time shape, else `pin-canary` (an empty start would let every old line corroborate);
+  the end-of-call day must be a `dddd-dd-dd` shape too, as the shim checks its own, because it names a
+  file below `$HOME`; a call that crosses UTC midnight reads both days' files.
+- **The reference is HEAD's committed blob for `gh` beside `$0`, and not the working tree or the
+  deployed file.** `git ls-tree HEAD -- gh` names the entry's mode and blob id (status checked on its
+  own, never piped), the mode must be `100755` or `100644` (a symlink at HEAD fails), and the deployed
+  `gh` is hashed with `git hash-object --no-filters` and its id compared with the blob's: no
+  working-tree state git can misreport (`assume-unchanged`, `skip-worktree`, a clean filter,
+  `core.autocrlf`) is consulted. Every git read goes through `git_clean`, which unsets every `GIT_`
+  variable and runs `git --no-replace-objects`: a `git replace` ref on HEAD's commit or tree makes
+  `ls-tree` name a substitute blob (measured by Warden on git 2.54), so the byte-compare would pass on
+  substituted bytes; `GIT_NO_REPLACE_OBJECTS` alone would be scrubbed with the other `GIT_` variables.
+  `TestCheck_R28_ReferenceNotTheCommittedText_ExitsOneByteCompare` has a row for each of a replaced
+  commit and a replaced tree (a replaced subtree below the root is not seeded).
+  ⚠ **Known limit, signed:** the check trusts the local object store below the root tree without
+  re-verifying it. `ls-tree` verifies the hashes of the commit and the root tree but not of subtrees
+  (measured by Warden on git 2.54: overwriting the loose object for the `shim/` subtree made
+  `git --no-replace-objects -C shim ls-tree HEAD -- gh` name a forged blob, rc 0; only `git fsck` sees
+  it; a loose forgery of an already-packed object loses to the pack), so a same-user forgery of a
+  subtree object is not detected. The maintainer signed it 2026-12-03, "State the limit, sign it
+  (Recommended)": the spec's Dismissed review flags, "check-gh-shim final read (2026-12-03)". The comparison is by git
+  object id, not a `cmp` of the two files' bytes: equal ids stand for equal bytes on a hash git trusts
+  (**measured only on Apple Git-157, whose `git version --build-options` shows `sha1: SHA1_DC`**, sha1
+  with collision detection; another build or a sha256 repository was not run). `byte-compare` also
+  fails when the beside-file and the `gh` on `PATH` are the same file (`-ef`). The reason is not that
+  the comparison could not fail: a deployed `gh` that links to the tracked file takes every later
+  working-tree edit live with no commit, and this script reached through a symlink in the deployed
+  directory reads its reference from that directory's repository, which is not this one. It also fails
+  when git cannot be read (HEAD's entry unreadable) and when the beside-file is not a regular file
+  (`-f`).
+  ⚠ Only `gh` beside the script is compared with HEAD: `check-gh-shim` itself may be edited or
+  uncommitted and the command still passes, and it does not check that the repository holding `gh` is
+  the one the lead means. A deployed `gh` that equals HEAD's blob passes whatever the working tree
+  holds. The fixture copies that run a seeded command (`shim_check_test.go`) are a copy of the script
+  beside a copy of `shim/gh`, committed in their own throwaway repository. The two tests that run the
+  real script in place, `TestCheck_R28_TheShippedPairInACommittedCheckout_ExitZero` and the edge tests
+  (`check_gh_shim_edge_test.go`), deploy HEAD's `shim/gh` (`shimCommittedText`: `git cat-file blob
+  HEAD:./gh`, replace refs off), not the working file, so an uncommitted edit to `shim/gh` leaves them
+  green (demonstrated 2026-12-03: an appended line, `go test -run '^TestCheck_|^TestEdgeCheckGHShim'`
+  green). They are red only when `shim/gh` is not committed at HEAD. Reasoned, not run: a test that
+  reads the working `shim/gh` for another purpose (`shim_*_test.go`'s shim tests) is unaffected, and
+  stays red on an edit to the shim by design.
+- **The login check is negative by design:** only a line that is exactly `User` fails; a failing
+  call passes. `gh`'s own stderr on that call is dropped, but lines beginning `gh shim:` (the shim's
+  record and volume-warning lines) pass through; the call's exit status travels on fd 4 around the
+  filter, so it is gh's and not the filter's, and the script captures it into the output string, where
+  no decision reads it (only a line that is exactly `User` decides). gh's fd 4 is closed, so gh cannot
+  write into that stream. Its positive control is R-36's one-time S4 control, not this command.
+- **Exit 0 does not show the cross-call half of FD-11's canary** (a `cd` made in an earlier Bash call):
+  the lead records that from the transcript (R-28's cross-call record).
+- **Fail closed:** a check that cannot be evaluated (no `gh` on `PATH`, HEAD's entry for the tracked shim unreadable or
+  not a regular file, the beside-file missing, clock unreadable) fails with its own check name (exit 1), never passes.
+  `GODEBUG` is unset early, because the canary call's stderr passes through and
+  `GODEBUG=http2debug=2` would log the token there (this verifier is not bound by FD-7).
+  ⚠ Same hardening as the shim where it applies (first statement `set +x +v +a`, then `unset -f
+  command`, a `_sck_` prefix with an `unset` line, `GIT_` variables unset for git reads);
+  `shim_check_test.go` pins the first two and the prefix, lexically (the scan uses the shim test's
+  anchor class, so an assignment in a case arm or after `;` is seen, but its own name classes: names of
+  either case and `for` loop variables, with only `IFS` exempt; seeded rows for an upper-case
+  assignment and a loop variable must be flagged; the unset-line scan reads `_sck_` names of either
+  case, with its own seeded rows). Every external command the script runs is `command`-prefixed, started by
+  `exec` (`exec git`), or run by a path containing a slash, which bash will not import a function for
+  (Warden measured that bash 3.2 refuses `BASH_FUNC_/usr/bin/true%%`; the `"$_sck_gh"` calls), because a
+  decision rides on each: `awk` (which `GIT_` names `git_clean` unsets), `tr` (the case fold in the
+  expected-repository comparison) and `printf` (the CR and tab values) are prefixed, and
+  `TestCheck_Hardening_ExportedFunctionCannotReplaceACommandADecisionRidesOn` pins `awk` and `tr`
+  (not `printf`: reasoned, not run).
+- **Not wired:** nothing runs it but the lead, by hand, and `just check`'s tests. A change to it is a
+  change to a control; review it as one.
 
 ## Per-repo gotchas
 

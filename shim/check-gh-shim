@@ -1,0 +1,288 @@
+#!/bin/sh
+set +x +v +a
+# Bash imports an exported function named command, and it would then replace
+# every `command` prefix below. dash imports no functions, so the unset does
+# nothing there.
+unset -f command
+# This verifier is not bound by FD-7, and it passes the shim's stderr through:
+# GODEBUG=http2debug=2 would make Go's HTTP client log the token there.
+unset GODEBUG
+
+# check-gh-shim: S7's one command (spec R-28). It checks that the deployed gh
+# shim is the tracked one and that a session's token is pinned to its own
+# repository, from a working directory inside another repository's clone.
+#
+#   check-gh-shim <owner/repo> <clone-path>
+#
+# Exit 0 pass, 1 fail, 2 inconclusive. A non-zero exit names its check on stderr
+# as one line `check-gh-shim: <check>: <reason>`. The checks run in this order,
+# and a later one runs only if every earlier one passed:
+#
+#   1. the preconditions (exit 2): the inputs are well formed, the given clone's
+#      origin resolves to a repository other than the expected one, and the
+#      working directory is inside the given clone;
+#   2. byte comparison of the deployed shim with the tracked one;
+#   3. the pin canary: one shim call from here lists exactly the expected
+#      repository, corroborated by today's record;
+#   4. the login check: the shim's token does not print `User` as the login type.
+#
+# This file is a control on a trust boundary and fails closed: a check that
+# cannot be evaluated fails (exit 1), never passes. Constraints the code does
+# not show:
+#
+# - The command holds no token. The shim holds it and hands it to gh; this
+#   script only compares text and reads names. Do not echo the shim's output: a
+#   mismatch reports a count and a reason, never the text.
+# - The canary call's stderr passes through whole (the shim's `gh shim:` lines,
+#   the helper's own text). The login call's stderr is dropped except the lines
+#   beginning `gh shim:`, the shim's own record and volume-warning lines: a token
+#   that cannot see /user is the expected case and gh says so loudly.
+# - The tracked reference is HEAD's committed blob for `gh` beside this script, read
+#   from the object database and never from the working tree: git's own view of the
+#   working file can be wrong (assume-unchanged, skip-worktree, a clean filter,
+#   core.autocrlf), so no check of it stands in for reading HEAD. Every git read
+#   runs with --no-replace-objects, so a `git replace` cannot substitute HEAD's
+#   objects. The check trusts the local object store below the root tree without
+#   re-verifying it: git verifies the hashes of the commit and the root tree but
+#   not of subtrees, so a same-user forgery of the `shim/` subtree's loose object
+#   is not detected (only `git fsck` sees it). That is a signed known limit: the
+#   spec's Dismissed review flags, "check-gh-shim final read (2026-12-03)". An
+#   uncommitted file, a HEAD entry that is not a regular file (a
+#   symlink) or a directory git cannot read fails byte-compare. The beside-file
+#   must also not be the deployed file itself: a gh deployed as a link to the
+#   tracked file would take every later working-tree edit live with no commit, and
+#   this script reached through a symlink in the deployed directory would read its
+#   reference from that directory's repository, which is not this one.
+# - POSIX sh only. Every name assigned carries the private prefix _sck_ and is
+#   unset first, so a caller-exported name of ours never reaches gh (FD-7).
+#   TestCheck_Hardening_InternalNamesAreNotExportedToGH fails when one is
+#   missing from the unset line.
+
+unset _sck_nl _sck_cr _sck_tab _sck_expected _sck_clone _sck_owner _sck_name _sck_origin _sck_url _sck_rest _sck_repo _sck_lc_expected _sck_lc_clone _sck_clone_top _sck_cwd_top _sck_gh _sck_dir _sck_tracked _sck_ent _sck_blob _sck_hash _sck_start _sck_out _sck_day _sck_day_end _sck_file _sck_found _sck_names _sck_gv
+
+_sck_nl='
+'
+_sck_cr=$(command printf '\r')
+_sck_tab=$(command printf '\t')
+
+inconclusive() {
+  command printf 'check-gh-shim: preconditions: %s\n' "$1" >&2
+  exit 2
+}
+
+fail() {
+  command printf 'check-gh-shim: %s: %s\n' "$1" "$2" >&2
+  exit 1
+}
+
+usage_exit() {
+  command printf 'check-gh-shim: preconditions: %s\n' "$1" >&2
+  command printf '%s\n' \
+    'usage: check-gh-shim <owner/repo> <clone-path>' \
+    '  <owner/repo>  the repository the session is expected to be pinned to, spelled as GitHub spells it' \
+    '  <clone-path>  a clone of a DIFFERENT repository; run this command from a working directory' \
+    '                inside it, after a separate earlier call that did the cd' \
+    '  exit 0 pass, 1 fail, 2 inconclusive; a non-zero exit names its check on stderr' >&2
+  exit 2
+}
+
+# git_clean runs git with every GIT_-prefixed variable unset, in a subshell, as
+# the shim does: an injected GIT_DIR must not re-point a read. The names come from
+# awk's ENVIRON and the sentinel must be last, so an awk that fails leaves GIT_
+# variables in place and stops here instead of running git. `command awk`: an
+# exported function named awk that printed only the sentinel would leave them in
+# place. --no-replace-objects: a `git replace` ref makes git report a substitute
+# object for HEAD's commit or tree, so the entry read would name a blob that is not
+# the committed one; GIT_NO_REPLACE_OBJECTS is a GIT_ variable and is unset above.
+git_clean() {
+  (
+    set -f
+    IFS=$_sck_nl
+    _sck_names=$(command awk 'BEGIN { for (k in ENVIRON) if (index(k, "GIT_") == 1) print k; print "--end--" }') || exit 1
+    case $_sck_names in
+      --end--) _sck_names= ;;
+      *"$_sck_nl--end--") _sck_names=${_sck_names%"$_sck_nl--end--"} ;;
+      *) exit 1 ;;
+    esac
+    for _sck_gv in $_sck_names; do
+      unset -v "$_sck_gv" || exit 1
+    done
+    exec git --no-replace-objects "$@"
+  )
+}
+
+# valid_half accepts [A-Za-z0-9_.][A-Za-z0-9_.-]*, neither . nor .., with the
+# characters spelled out so no locale can widen a range.
+valid_half() {
+  case $1 in
+    ''|.|..|-*) return 1 ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# parse_repo STRING succeeds when STRING is exactly owner/repo.
+parse_repo() {
+  case $1 in
+    *"$_sck_nl"*|*"$_sck_cr"*|*/*/*) return 1 ;;
+    */*) ;;
+    *) return 1 ;;
+  esac
+  _sck_owner=${1%%/*}
+  _sck_name=${1#*/}
+  valid_half "$_sck_owner" && valid_half "$_sck_name"
+}
+
+# lower STRING prints STRING in lower case, with the letters spelled out so the
+# locale cannot change the mapping.
+lower() {
+  command printf '%s' "$1" | command tr ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz
+}
+
+# not_regular PATH succeeds when PATH is a symlink, or exists as anything but a
+# regular file. The shim refuses to write such a record, so a line found there was
+# not written by the shim. -h is tested first because -f follows links.
+not_regular() { command [ -h "$1" ] || { command [ -e "$1" ] && command [ ! -f "$1" ]; }; }
+
+# Step 1: the preconditions. Each is a condition that must hold; one that does
+# not makes the result inconclusive, before any shim call (D19).
+if command [ "$#" -ne 2 ]; then
+  usage_exit 'expected exactly two arguments'
+fi
+_sck_expected=$1
+_sck_clone=$2
+parse_repo "$_sck_expected" || usage_exit 'the first argument is not owner/repo'
+case $_sck_clone in
+  ''|*"$_sck_nl"*) usage_exit 'the second argument is not a clone path' ;;
+esac
+
+# The origin is read as the shim reads one (R-18).
+_sck_origin=$(git_clean -C "$_sck_clone" config --local --get remote.origin.url 2>/dev/null) || inconclusive 'the given clone has no readable origin'
+case $_sck_origin in
+  *"$_sck_nl"*|*"$_sck_cr"*) inconclusive 'the given clone'\''s origin holds a line break' ;;
+esac
+_sck_url=${_sck_origin%.git}
+case $_sck_url in
+  https://github.com/*/*) ;;
+  *) inconclusive 'the given clone'\''s origin is not an https github.com URL' ;;
+esac
+_sck_rest=${_sck_url#https://github.com/}
+parse_repo "$_sck_rest" || inconclusive 'the given clone'\''s origin is not owner/repo'
+_sck_repo=$_sck_rest
+
+# GitHub treats names case-insensitively, so a clone of the expected repository
+# spelled in another case is still the expected repository.
+_sck_lc_expected=$(lower "$_sck_expected") || inconclusive 'the repositories could not be compared'
+_sck_lc_clone=$(lower "$_sck_repo") || inconclusive 'the repositories could not be compared'
+if command [ "$_sck_lc_expected" = "$_sck_lc_clone" ]; then
+  inconclusive 'the given clone is a clone of the expected repository, so the canary could not tell a pin from no pin'
+fi
+
+_sck_clone_top=$(git_clean -C "$_sck_clone" rev-parse --show-toplevel 2>/dev/null) || inconclusive 'the given path is not inside a git work tree'
+_sck_cwd_top=$(git_clean rev-parse --show-toplevel 2>/dev/null) || inconclusive 'the working directory is not inside a git work tree'
+if command [ -z "$_sck_clone_top" ] || command [ "$_sck_clone_top" != "$_sck_cwd_top" ]; then
+  inconclusive 'the working directory is not inside the given clone'
+fi
+
+# Step 2: the file `command -v gh` resolves to is byte-identical to the tracked
+# shim, which sits beside this script. The file compared is the file run below.
+_sck_gh=$(command -v gh) || fail byte-compare 'no gh on PATH'
+case $_sck_gh in
+  *"$_sck_nl"*) fail byte-compare 'gh resolves to a path holding a newline' ;;
+  /*) ;;
+  *) fail byte-compare 'gh does not resolve to an absolute file path' ;;
+esac
+command [ -f "$_sck_gh" ] || fail byte-compare 'the gh on PATH is not a regular file'
+case $0 in
+  */*) _sck_dir=${0%/*} ;;
+  *) _sck_dir=. ;;
+esac
+_sck_tracked=$_sck_dir/gh
+command [ -f "$_sck_tracked" ] || fail byte-compare 'the tracked shim was not found beside this command'
+# The deployed gh must be a copy, not the tracked file: a deployed link to it would
+# follow later working-tree edits with no commit, and this script reached through a
+# symlink in the deployed directory would read HEAD from that directory's repository.
+if command [ "$_sck_gh" -ef "$_sck_tracked" ]; then
+  fail byte-compare 'the deployed gh and the tracked shim are the same file, not a deployed copy of the committed one'
+fi
+# The reference is HEAD's blob for gh beside this script. ls-tree names the entry's
+# mode and blob in one call, and its status is checked on its own: a failed git is
+# never an empty stream. Only a regular file (100755, 100644) is accepted, so a
+# symlink at HEAD is refused. The deployed file is hashed as raw bytes
+# (--no-filters: no clean filter, no autocrlf) in its own call, and the two ids are
+# compared. Git's object id (sha1 with collision detection, or sha256) stands for
+# the bytes; capturing the blob instead would need a temporary file, since a shell
+# variable cannot hold every byte string.
+_sck_ent=$(git_clean -C "$_sck_dir" ls-tree HEAD -- gh 2>/dev/null) || fail byte-compare 'git could not read HEAD'\''s entry for the tracked shim'
+case $_sck_ent in
+  *"$_sck_nl"*) fail byte-compare 'git named more than one HEAD entry for the tracked shim' ;;
+  "100755 blob "*"${_sck_tab}gh"|"100644 blob "*"${_sck_tab}gh") ;;
+  *) fail byte-compare 'the tracked shim is not a regular file committed at HEAD beside this command' ;;
+esac
+_sck_blob=${_sck_ent#* blob }
+_sck_blob=${_sck_blob%"${_sck_tab}gh"}
+case $_sck_blob in
+  ''|*[!0123456789abcdef]*) fail byte-compare 'git named an unreadable blob id for the tracked shim' ;;
+esac
+_sck_hash=$(git_clean -C "$_sck_dir" hash-object --no-filters -- "$_sck_gh" 2>/dev/null) || fail byte-compare 'git could not hash the deployed gh'
+command [ "$_sck_hash" = "$_sck_blob" ] || fail byte-compare 'the deployed gh is not byte-identical to the committed shim'
+
+# Step 3: the pin canary. The whole output decides: stdout must be exactly the
+# expected repository and one newline, and the exit status 0. The status is
+# appended after a blank line, so no trailing newline of gh's can be lost to the
+# command substitution.
+case ${HOME-} in
+  /*) ;;
+  *) fail pin-canary 'HOME is unset or not an absolute path' ;;
+esac
+_sck_start=$(command date -u +%Y-%m-%dT%H:%M:%SZ) || fail pin-canary 'the clock could not be read'
+case $_sck_start in
+  [0123456789][0123456789][0123456789][0123456789]-[0123456789][0123456789]-[0123456789][0123456789]T[0123456789][0123456789]:[0123456789][0123456789]:[0123456789][0123456789]Z) ;;
+  *) fail pin-canary 'the clock did not print a UTC time' ;;
+esac
+_sck_out=$("$_sck_gh" api installation/repositories --jq '.repositories[].full_name' </dev/null; command printf '\nrc=%s' "$?")
+case $_sck_out in
+  "$_sck_expected$_sck_nl${_sck_nl}rc=0") ;;
+  *) fail pin-canary 'the shim call did not exit 0 printing exactly the expected repository on one line' ;;
+esac
+# Corroboration: a minted line for the expected repository, stamped at or after
+# the start. The call may have crossed UTC midnight, so the start's day and the
+# end's day are both read.
+_sck_day_end=$(command date -u +%Y-%m-%d) || fail pin-canary 'the clock could not be read'
+# The day names a file below $HOME, so it is checked as the shim checks its own.
+case $_sck_day_end in
+  [0123456789][0123456789][0123456789][0123456789]-[0123456789][0123456789]-[0123456789][0123456789]) ;;
+  *) fail pin-canary 'the clock did not print a UTC date' ;;
+esac
+_sck_found=0
+for _sck_day in "${_sck_start%%T*}" "$_sck_day_end"; do
+  _sck_file=$HOME/.local/state/sigil/gh-shim/$_sck_day.log
+  # A symlinked or non-regular record is no corroboration: the shim refuses to
+  # write one, so whatever it holds the shim did not put there.
+  if not_regular "$_sck_file"; then
+    fail pin-canary 'the shim'\''s record for a day is a symlink or not a regular file'
+  fi
+  if command awk -F '\t' -v r="$_sck_expected" -v s="$_sck_start" '$2 == r && $4 == "minted" && ($1 "") >= (s "") { n++ } END { exit !n }' "$_sck_file" 2>/dev/null; then
+    _sck_found=1
+  fi
+done
+command [ "$_sck_found" -eq 1 ] || fail pin-canary 'the shim call looked right but today'\''s record holds no minted line for the expected repository at or after the start'
+
+# Step 4: the login check, negative by design. Only a line that is exactly User
+# fails; a failing call, or any other output, passes. Its positive control is
+# R-36's one-time S4 control, not this command.
+# gh's stderr goes through a filter that keeps the lines beginning `gh shim:`, to
+# this script's stderr; fd 3 carries the call's stdout and fd 4 the status line
+# around the filter, so the status is gh's and not the filter's.
+_sck_out=$(
+  {
+    { "$_sck_gh" api user --jq .type </dev/null 2>&1 1>&3 3>&- 4>&-; command printf '\nrc=%s' "$?" >&4; } |
+      command awk 'index($0, "gh shim:") == 1' >&2
+  } 3>&1 4>&1
+)
+case $_sck_out in
+  User"$_sck_nl"*|*"$_sck_nl"User"$_sck_nl"*) fail login-check 'the shim'\''s token printed User as the login type' ;;
+esac
+
+command printf 'check-gh-shim: pass\n'
+exit 0
