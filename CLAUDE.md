@@ -55,24 +55,28 @@ just check
 ```
 
 Chains `vet` → `fmt-check` → `test` (`go vet ./...`, `test -z "$(gofmt -l .)"`,
-`go test ./...`). **Measured 2026-11-25: all green, exit 0, 48 s wall
-(`go test -count=1 -v ./...`, 14:24:24 to 14:25:12 UTC). 225 top-level tests pass, 3 skip, 0 fail.**
+`go test ./...`). **Measured 2026-12-15: all green, exit 0
+(`go test -count=1 -v ./...`). 266 top-level tests pass, 3 skip, 0 fail.**
 ⚠ **State the counting method, because it has already drifted once**: this number is
 top-level only — `go test -count=1 -v ./...` then `grep -c '^--- PASS'` and `'^--- SKIP'`,
-which counts neither subtests nor `TestMain`. The tree holds 229 `func Test` (`cat *_test.go | grep -c '^func Test'`); one is `TestMain`,
-leaving 228 top-level tests = 225 pass + 3 skip (2026-11-25, same method). The three skips are
+which counts neither subtests nor `TestMain`. The tree holds 270 `func Test` (`cat *_test.go | grep -c '^func Test'`); one is `TestMain`,
+leaving 269 top-level tests = 266 pass + 3 skip (2026-12-15, same method). The three skips are
 `TestCLI_HelperGet_ValidGitHubPath`, `TestCLI_LeakScan_TokenNotInStderr` and
 `TestCLI_Landing_LeakScan_TokenOnStdoutOnly`, all gated on the 1Password variables.
 **`just ci` is `check` plus `govulncheck`, and it is what GitHub runs** (`.github/workflows/ci.yml`, on
 `ubuntu-latest` and `macos-latest`); run it locally before opening a PR. ⚠ **Measured locally 2026-11-11; GitHub runs since are listed below:**
 `just ci` on go directive 1.26.10, 14:52:55 to 14:53:04, exited 1 (govulncheck found GO-2026-6859, exit 3); at e99273b on
 go1.26.11 it exited 0 (14:54:44 to 14:54:59, "Your code is affected by 0 vulnerabilities").
+**Measured locally 2026-12-15:** `just ci` on go directive 1.26.12 (the go command fetched go1.26.12 under
+GOTOOLCHAIN auto; local Go was 1.26.11) exited 0, 17:11:38 to 17:13:12 UTC, "Your code is affected by 0
+vulnerabilities"; the test count is the headline figure above.
 **Measured on GitHub 2026-11-18 (`gh run list --repo prmanahan/sigil --workflow CI`, `gh run view <id> --json jobs`):**
 both jobs (`ci (ubuntu-latest)`, `ci (macos-latest)`) passed on the 2026-11-11 `push` to `main`, the 2026-11-16 weekly
 `schedule` run, and PR #11 (2026-11-18, rebase-merged as 2fb8fac, both required checks green). The one red run, the
-2026-11-11 `pull_request` run on 0589b71, **predates the requirement** (ruleset version 57356339): ⚠ **no run has been
-seen red while the requirement was in force**, so that a red check blocks a merge rests on GitHub's documented
-behaviour, not on anything observed here.
+2026-11-11 `pull_request` run on 0589b71, **predates the requirement** (ruleset version 57356339). **Observed
+2026-12-15:** PR #23's run 49594443831 was red on both required checks with ruleset 27038849 active; its
+auto-merge was enabled and `mergeStateStatus` was `BLOCKED`. ⚠ `BLOCKED` alone does not name its cause, so
+that a red check holds a merge is consistent with that observation, not proven by it.
 The Linux job skips the pty CLI tests (they run only on darwin), so the macOS job is *expected* to be
 the one with pty coverage; ⚠ **that is not confirmed on the hosted runner**: CI runs `go test` without `-v`, so the
 logs do not show a skip or a run.
@@ -152,10 +156,22 @@ leak, not pinned.
 
 ⛔ **`semgrep` is NOT in `just check` or `just ci`, and nothing re-runs it.** It was run once, at the
 original review. `govulncheck` is not in `just check` but is in `just ci`, so CI runs it on every PR
-and every push to `main`; it last ran clean (0 reachable vulnerabilities) on 2026-11-09, at Go
-directive 1.26.10. `just ci` reported GO-2026-6859 against 1.26.10 (`just` exit 1);
-the directive is now 1.26.11 and `just ci` at e99273b exited 0 with 0 vulnerabilities (both runs
-local, 2026-11-11). **GitHub has since run it green** (see above). ⚠ **It also runs weekly** (Monday 06:17 UTC, a `schedule` trigger), so an
+and every push to `main`; it last ran clean (0 reachable vulnerabilities) locally on 2026-12-15 at Go
+directive 1.26.12. `just ci` reported GO-2026-6859 against 1.26.10 (`just` exit 1);
+`just ci` at e99273b on 1.26.11 exited 0 with 0 vulnerabilities (both runs local, 2026-11-11).
+GitHub ran 1.26.11 green through the 2026-12-07 weekly run; its 2026-12-15 runs (49442048328 scheduled,
+49594443831 on PR #23) failed on GO-2026-7052, GO-2026-7051 and GO-2026-7049 (net/http, fixed in 1.26.12).
+**Measured 2026-12-15** (a control run against main at a828950, go 1.26.11): exit 1, "affected by 3
+vulnerabilities", with govulncheck's traces running through `exchange.go` (`exchangeInstallationToken` →
+`http.Client.Do`) and `main.go` (`cmdDoctor`); govulncheck traces through `cmdDoctor`, which is not a claim
+that it is reachable in practice. The directive is now 1.26.12 and `just ci` there exited 0 locally on
+2026-12-15; **GitHub's run at 1.26.12 is pending**. ⛔ **The advisories are taken in the installed binary only
+once `~/.local/bin/sigil` is rebuilt at 1.26.12 or later and redeployed by hand** (check with
+`go version ~/.local/bin/sigil`); measured 2026-12-15, the installed binary reports go1.26.11, so the
+directive has reached CI and not the binary git runs. Also in the output: GO-2026-5024, in
+`golang.org/x/sys/windows` v0.40.0, Windows-only, module-level, no affected package imported (it predates
+this change; bumping `x/sys` is separate upkeep).
+⚠ **It also runs weekly** (Monday 06:17 UTC, a `schedule` trigger), so an
 advisory against an unchanged tree is seen within a week. Per GitHub's docs ("Notifications for scheduled workflows are
 sent to the user who last modified the cron syntax in the workflow file",
 `events-that-trigger-workflows.md` in `github/docs`), a red scheduled run notifies the user who last
@@ -193,8 +209,9 @@ accrues advisories between runs.
   CI runs `just ci` (`vet`, `fmt-check`, `test`, `govulncheck`) on `pull_request`, on `push` to
   `main` and weekly. It does **not** run the 1Password-gated happy-path tests (no secrets there; both skip) and
   does **not** run the secret scan. ⇒ **A PR cannot merge on a red or missing `ci (ubuntu-latest)` or
-  `ci (macos-latest)`, and auto-merge waits for them** (GitHub's documented behaviour; ⚠ not observed
-  here, since no run has been seen red while the requirement was in force). ⛔ **"Required" is not "verified":** a
+  `ci (macos-latest)`, and auto-merge waits for them** (GitHub's documented behaviour; ⚠ the one
+  observation is PR #23, run 49594443831, red on both checks with auto-merge enabled and merge state `BLOCKED`,
+  2026-12-15; `BLOCKED` alone does not name its cause). ⛔ **"Required" is not "verified":** a
   green PR means vet, format, the default test gate and `govulncheck` passed, never that the happy path
   worked or that nothing secret was committed. ⇒ **The per-clone pre-commit secret-scan hook remains a
   layer the actor being constrained can skip** (`--no-verify`, or never installing it), and no CI layer
@@ -646,8 +663,9 @@ resolve from inside the clone, so the command does not start.
 - **28 MB binary, multi-second cold build.** The 1Password Go SDK is a WASM core, so the tree
   embeds a WASM runtime, the Extism plugin framework, and an OTLP/protobuf stack. Three direct
   dependencies, nine indirect.
-- **Go 1.26.11** in `go.mod` — a `go` directive, so a **minimum, not a pin**, raised from 1.26.10
-  to take GO-2026-6859 (net/http, fixed in 1.26.11); before that, from 1.26.4 to take the
+- **Go 1.26.12** in `go.mod` — a `go` directive, so a **minimum, not a pin**, raised from 1.26.11
+  to take GO-2026-7049, GO-2026-7051 and GO-2026-7052 (net/http, fixed in 1.26.12); before that,
+  from 1.26.10 to take GO-2026-6859 (net/http, fixed in 1.26.11) and from 1.26.4 to take the
   standard-library advisories fixed in 1.26.10. There is deliberately no `toolchain`
   line. **Measured 2026-11-09 with go1.26.10 darwin/arm64, in a throwaway module:** with
   `go 1.26.10` and `toolchain go1.26.10`, `go build` fails (`go: updates to go.mod needed; to
