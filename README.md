@@ -172,10 +172,14 @@ You need a 1Password plan with service accounts and Go 1.26.12 or newer.
 
    ```sh
    #!/bin/sh
+   set +x +v +a
+   unset GODEBUG SIGIL_GITHUB_API_URL
    OP_SERVICE_ACCOUNT_TOKEN="$(security find-generic-password -s <keychain-item> -w)"
    export OP_SERVICE_ACCOUNT_TOKEN
    exec "$HOME/.local/bin/sigil" "$@"
    ```
+
+   Keep those two lines first, in that order. If the caller has shell tracing switched on through `SHELLOPTS`, the token line would otherwise print the service-account token to stderr. `GODEBUG=http2debug=2` could make Sigil log its GitHub tokens there, and `SIGIL_GITHUB_API_URL` would send its sign-in to another host.
 
    Keep the `"$@"`. Git passes `get`, `store` or `erase` as an argument, and Sigil treats no argument as `get`.
 
