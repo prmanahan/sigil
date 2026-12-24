@@ -151,7 +151,7 @@ Sigil is in Go where I'd normally default to Rust. When I built it there was no 
 
 ## Setup
 
-You need a 1Password plan with service accounts and Go 1.26.11 or newer.
+You need a 1Password plan with service accounts and Go 1.26.12 or newer.
 
 1. **Register a GitHub App** on your account, with the webhook off. Set its visibility to *Any account* if it has to install anywhere other than the account that owns it, because a private App can only install there. Public controls who can discover and install the App, and it doesn't expose the key. Note the App ID, which isn't a secret.
 2. **Set its repository permissions** to what your automation needs and no more. That's what the App is granted, and git gets all of it.
@@ -199,13 +199,25 @@ You need a 1Password plan with service accounts and Go 1.26.11 or newer.
 
 ### Optional: the `gh` shim for agent sessions
 
-`gh` on its own uses whatever login it holds. The shim is a replacement `gh` for agent sessions: it finds the repository the session is working in, mints a landing token for that repository only (`sigil-helper token --landing <owner>/<repo>`), and runs the real `gh` with that token in that one process's environment. It is `shim/gh` in this repository, a POSIX `sh` script, and nothing installs it for you. This is task #4741 in the maintainer's tracker.
+`gh` on its own uses whatever login it holds. The shim is a replacement `gh` for agent sessions: it finds the repository the session is working in, mints a landing token for that repository only (`sigil-helper token --landing <owner>/<repo>`), and runs the real `gh` with that token in that one process's environment. It is `shim/gh` in this repository, a POSIX `sh` script, and nothing installs it for you. A Claude Code `SessionStart` hook puts it first on `PATH`. This is task #4741 in the maintainer's tracker.
 
-**What it can take down.** Once the wiring line below is in place, every Claude Code session on the machine, lead or dispatched, runs `gh` through the shim. Outside a clone whose `origin` is an `https://github.com/<owner>/<repo>` URL, `gh` fails with a `gh shim:` line instead of running. The same goes for any call where the mint fails. Nothing falls back to your own `gh` login. The shim also runs `gh` with its own config directory (`~/.config/sigil/gh`) and data directory (`~/.local/share/sigil/gh-data`), so `gh`'s stored login is not used. Your terminal is unaffected, because the wiring only fires when `CLAUDECODE` is set.
+**What it can take down.** Once the hook entry below is in place, every Claude Code session on the Mac that runs it, in every repository, lead and dispatched alike, gets the shim first on `PATH` for its Bash calls, so `gh` found by name there is the shim (the exceptions are listed below). Outside a clone whose `origin` is an `https://github.com/<owner>/<repo>` URL that your App and config cover, `gh` fails with a `gh shim:` line. The same goes for any call where the mint fails. The shim runs `gh` with its own config directory (`~/.config/sigil/gh`) and data directory (`~/.local/share/sigil/gh-data`), so a call that goes through it never uses your stored `gh` login. Every such call also mints, which reads 1Password, and git shares that daily limit: once it is used up, `gh` stops, and git stops when its cached tokens run out. No hook runs at your own terminal and no shell start-up file is edited, so `gh` there is unchanged.
 
-1. **Choose the shim directory.** It holds `gh` and nothing else, and it must sit outside every directory already on `PATH`, or the shim would shadow `gh` for your terminal too. I use `~/.local/share/sigil/gh-shim-bin`. Run `mkdir -p ~/.local/share/sigil/gh-shim-bin` and `chmod 700` it.
+**What it does not do.** The shim is a default path, not a boundary: a session can still ask Sigil directly for a wider token ([What it protects and what it doesn't](#what-it-protects-and-what-it-doesnt)). A session or command that misses the shim runs the real `gh`, on your own login while you have one, and **nothing reports it**: no error, no warning and no line in the record. Once you have removed that login (`gh auth logout`), a missed call fails for want of a login instead. Known and possible ways to miss:
 
-2. **Write the real-`gh` path.** The shim needs the absolute path of the real `gh`, and it finds it in the first line of `~/.config/sigil/gh-real-path`. Setting `SIGIL_GH_REAL` in the environment overrides the file. Take the path from a shell that is not wired, before step 5, and check what you wrote:
+- A hook command gets the real `gh` (measured with a stand-in shim).
+- A command that runs `gh` through a login shell (`bash -lc`, `zsh -lc`) skips the shim. Measured on my Mac with a stand-in shim: the start-up files put Homebrew first, so both resolved the real `gh`, while a direct call, `sh -c`, `bash -c` and `zsh -c` got the shim.
+- A command that calls the real `gh` by its absolute path skips the shim.
+- A shim that is not executable is passed over and the real `gh` runs (measured with mode 644). A renamed shim is passed over the same way (inferred).
+- A session started before the entry was added keeps its old `PATH`.
+- A `--bare` session skips hooks (from `claude --help`, not run).
+- Not measured: a failing hook, `disableAllHooks` (possibly set by a cloned repository's own settings), a `--no-session-persistence` session, an entry lost from the settings file, a session that doesn't read your user-level settings (`--settings`, `--setting-sources`, `CLAUDE_CONFIG_DIR`), a headless `-p` session, a Claude Code upgrade that changes how hooks or `CLAUDE_ENV_FILE` work, a later `PATH` change that puts another `gh` first, a missing shim directory, and `gh` run by the status line, an MCP server or a slash-command shell block.
+
+#### Setup
+
+1. **Choose the shim directory.** It is a fixed absolute path outside every clone and worktree, holding nothing but `gh`, in a place nothing else installs into, updates or removes: not `~/.local/bin`, not a package manager's tree. It must also not be a directory already on `PATH`, or the shim would shadow `gh` for your terminal too. I use `~/.local/share/sigil/gh-shim-bin`. Run `mkdir -p ~/.local/share/sigil/gh-shim-bin` and `chmod 700` it.
+
+2. **Write the real-`gh` path.** The shim needs the absolute path of the real `gh`, and it finds it in the first line of `~/.config/sigil/gh-real-path`. Setting `SIGIL_GH_REAL` in the environment overrides the file. Take the path from your own terminal, not from an agent session, and check what you wrote:
 
    ```bash
    command -v gh > ~/.config/sigil/gh-real-path
@@ -221,41 +233,73 @@ You need a 1Password plan with service accounts and Go 1.26.11 or newer.
    mv ~/.local/share/sigil/gh-shim-bin/.gh.new ~/.local/share/sigil/gh-shim-bin/gh
    ```
 
-4. **Add the wiring line**, as the last `PATH` change in `~/.zshrc` and in no other start-up file. It prepends the shim directory only when `CLAUDECODE` is non-empty:
+4. **Add the hook entry** to your user-level settings, `~/.claude/settings.json`, by the [guarded edit](#editing-the-settings-file) below. It goes in `hooks.SessionStart`, after any entries already there, with no `matcher`. This is the element to add:
 
-   ```sh
-   if [ -n "${CLAUDECODE-}" ]; then PATH="$HOME/.local/share/sigil/gh-shim-bin:$PATH"; fi
+   ```json
+   {
+     "hooks": [
+       {
+         "type": "command",
+         "command": "printf 'export PATH=\"%s:$PATH\"\\n' \"$HOME/.local/share/sigil/gh-shim-bin\" >> \"$CLAUDE_ENV_FILE\""
+       }
+     ]
+   }
    ```
 
-5. **Verify**, from a new session. A session that started earlier keeps its old `PATH`.
-   - In a Claude Code session, `command -v gh` prints the shim path. In your own terminal it prints the real `gh`.
+   If you chose another directory, change that one path. The command appends one line to the file Claude Code names in `CLAUDE_ENV_FILE`, which each Bash call runs before its command. `$HOME` is expanded when the hook runs, and `$PATH` is written as it stands, so each call expands it. The command does nothing else: it runs no `gh` or Sigil, reads no secret and has no condition on the directory or repository.
+
+5. **Verify**, from a newly started session, with no `PATH` set by hand.
+   - As its first Bash command, `command -v gh` prints the shim path, and the session's env file, under `~/.claude/session-env/`, holds the line naming the shim directory. In your own terminal it prints the real `gh`.
    - `cmp shim/gh ~/.local/share/sigil/gh-shim-bin/gh` exits 0, so what is deployed is the tracked script.
    - `gh api repos/<owner>/<repo>` from inside a covered clone returns, and adds a line to today's record.
+   - `shim/check-gh-shim <owner>/<repo> <clone-path>` passes. Run it by its absolute path from inside a clone of a *different* repository: `<owner>/<repo>` is the session's own repository, and `<clone-path>` is that other clone. Record the pass with the checkout's `git rev-parse HEAD`, which [a fault in the shim alone](#a-fault-in-the-shim-alone) needs.
 
-**Deploy order.** Each step is a stop if it fails, and the next one waits.
+#### Deploy order
+
+Each step is a stop if it fails, and the next one waits.
 
 1. **The `sigil` binary.** Keep the prior one first, outside every `PATH` directory so a second `sigil` never sits where a shell could find it: copy `~/.local/bin/sigil` to `~/.local/share/sigil/sigil.prev`, then record `shasum -a 256` of both files and check the two values are equal. Run `sigil-helper doctor` once and note it passes. Build the new binary to a temporary name, rename it onto `sigil`, and record its `shasum -a 256` and the `git rev-parse HEAD` of the commit it was built from. This replaces the binary every wired clone's `git` uses, so the credential-helper path is the one to watch.
 2. **A landing mint, typed by hand at your terminal:** `sigil-helper token --landing <owner>/<repo>` against a throwaway repository. The token prints on your screen, so don't run it from an agent's tool call, where it would land in a transcript. A zero exit means GitHub's grant matched the request.
-3. **The shim**, steps 1 to 3 above.
-4. **The wiring line**, step 4 above, then step 5.
+3. **The shim directory and the shim**, setup steps 1 to 3.
+4. **The hook entry, last**, setup step 4, then step 5.
 
-**Reversal order.** Do these in order; the first is what stops new sessions using the shim.
+#### Editing the settings file
 
-1. Remove the wiring line from `~/.zshrc`.
-2. Restart running sessions. They keep the shim on `PATH` until they end.
+Every edit to `~/.claude/settings.json`, whether it adds the entry or removes it, changes that one entry and nothing else. **Never restore the whole file from a copy.** It also holds other hooks and your permission rules, deny rules included, and Claude Code writes to it too. If it stops parsing, a new session may run without those hooks and rules (not measured).
+
+1. Take a copy of the file.
+2. Build a candidate in the same directory, with the same file mode: the copy's contents with the one `SessionStart` element added or removed.
+3. Check that the candidate parses as JSON, and that comparing the parsed candidate with the parsed copy shows exactly that one entry added or removed.
+4. Read the settings file again. Rename the candidate over it only if that read is byte-identical to the copy. Otherwise discard the candidate and start again from a new copy.
+5. After the rename, check three things: the file parses; the comparison with the copy shows exactly the one entry; and a newly started throwaway session shows the change, with `command -v gh` as its first Bash command. After an addition it prints the shim path, and the session's env file, under `~/.claude/session-env/`, holds the line naming the shim directory. After a removal it prints the real `gh` and no env file of that session holds the line.
+
+If the parse or the comparison fails after the rename, make another one-entry edit the same way until both pass, ending either with the change you meant or with no change. If the new session doesn't show an addition, remove the entry the same way and stop. A write that Claude Code makes between the read in step 4 and the rename is lost, and nothing detects it.
+
+#### Reversal order
+
+1. **Remove the hook entry first**, by the guarded edit. New sessions get the real `gh`. An older session you resume may keep the shim until step 3 removes it (inferred, not run).
+2. **Leave the shim directory in place** until every session started before the removal has ended. A running session keeps the `PATH` line, and there is no switch that reaches it. Read the running Claude Code processes' start times (for example `ps -axo pid,lstart,command | grep '[c]laude'`, which can also match things that aren't sessions), check none is earlier than the removal, and record that.
 3. Remove the shim: `rm ~/.local/share/sigil/gh-shim-bin/gh`, then the directory.
-4. Restore the prior binary: check `shasum -a 256 ~/.local/share/sigil/sigil.prev` matches the value you recorded, copy it to a temporary name in `~/.local/bin` and rename that onto `~/.local/bin/sigil`, then check `shasum -a 256 ~/.local/bin/sigil` matches the recorded value again.
-5. In a new session, `command -v gh` prints the real `gh`.
+4. If the binary is at fault, restore the prior one: check `shasum -a 256 ~/.local/share/sigil/sigil.prev` matches the value you recorded, copy it to a temporary name in `~/.local/bin` and rename that onto `~/.local/bin/sigil`, then check `shasum -a 256 ~/.local/bin/sigil` matches the recorded value again.
+5. In a newly started session, confirm `command -v gh` prints the real `gh`.
 
-`~/.config/sigil/gh-real-path` and the record directory are inert once the shim is gone, and you can delete them. The shim never needed a harness permission rule containing `sigil`, so reversal has none to remove.
+**If you have removed your `gh` login**, that real `gh` fails for want of a login, and reversing does not include logging in again. Agent sessions then have no working `gh` until the shim is back.
 
-**Reading the record.** Every call that gets as far as finding the repository adds one tab-separated line to `~/.local/state/sigil/gh-shim/<UTC date>.log`: time, `<owner>/<repo>`, the grant class, the outcome and the mint time in seconds. It holds no token. When a day's mint count nears 70% of an assumed daily read limit, the shim prints a volume warning once and leaves a `<UTC date>.warned` marker in the same directory. One command reads both:
+`~/.config/sigil/gh-real-path` and the record directory are inert once the shim is gone, and you can delete them. The shim needs no Claude Code permission rule containing `sigil`, so reversal has none to remove.
+
+#### A fault in the shim alone
+
+Put back the last committed `shim/gh` that passed `check-gh-shim`, from the commit recorded with that pass. Check that commit out in a worktree (`git worktree add <dir> <commit>`), place `<dir>/shim/gh` as in setup step 3, then run `<dir>/shim/check-gh-shim` by its absolute path, because it compares the deployed shim with its own checkout's HEAD. Unlike a reversal, this reaches every running session at its next `gh` call. Before the first recorded pass there is no such commit, so use the reversal.
+
+#### Reading the record
+
+Every call that gets as far as finding the repository adds one tab-separated line to `~/.local/state/sigil/gh-shim/<UTC date>.log`: time, `<owner>/<repo>`, the grant class, the outcome and the mint time in seconds. It holds no token. When a day's mint count nears 70% of an assumed daily read limit, the shim prints a volume warning once and leaves a `<UTC date>.warned` marker in the same directory. One command reads both:
 
 ```bash
 tail -n +1 ~/.local/state/sigil/gh-shim/*.log ~/.local/state/sigil/gh-shim/*.warned
 ```
 
-(`zsh` says `no matches found` for a pattern with no files, which means nothing has been recorded yet.)
+(`zsh` says `no matches found` for a pattern with no files, so with no marker yet, read the `.log` pattern alone.)
 
 ### Optional: a second remote for your own pushes
 
@@ -274,7 +318,7 @@ Anything that reads the key needs `OP_SERVICE_ACCOUNT_TOKEN` in the environment,
 | `sigil-helper doctor` | Checks the config, that the service-account token is set, the key read and a JWT mint without contacting GitHub. Prints the App ID, counts and sizes, and never key or token material |
 | `sigil-helper store` or `erase` | No-ops, because git expects them to exist |
 
-`--rate-limit-only` is the one form that checks what GitHub granted, because a grant can differ from the request. In a live run against the API, an empty `permissions` object was granted every permission the installation held, write included, and an empty `repositories` list came back as `repository_selection: all`. So this form compares the response with what it asked for before it prints anything. Git's path asks for nothing narrower, so it has nothing to compare.
+`--rate-limit-only` and `--landing` check what GitHub granted, because a grant can differ from the request. In a live run against the API, an empty `permissions` object was granted every permission the installation held, write included, and an empty `repositories` list came back as `repository_selection: all`. So these two forms compare the response with what they asked for before they print anything. Git's path asks for nothing narrower, so it has nothing to compare.
 
 Any subcommand Sigil doesn't recognise, `--help` included, falls through to the credential-helper path and blocks reading stdin. There's no help output.
 
@@ -286,7 +330,7 @@ just test      # tests only
 just build     # writes ./sigil
 ```
 
-The tests use Go's `testing` package with no assertion library, and `jwt_test.go` also uses `golang-jwt`. GitHub is mocked with `httptest` and RSA keypairs are generated in process. Two tests skip unless both `OP_SERVICE_ACCOUNT_TOKEN` and `SIGIL_TEST_OP_KEY_REF` are set, and they're the end-to-end path and the whole-binary check that a token doesn't reach stderr. The two CLI tests that drive the binary under `script` also skip off macOS. The default run does check stderr on `sigil get`'s cache-hit path through the real binary, and on the one function that writes credentials, but a run without real 1Password credentials hasn't exercised a live mint. A GitHub workflow runs `just ci` (vet, format, tests and `govulncheck`) on pull requests, on pushes to `main` and once a week; the two 1Password-gated tests do not run there. Run `just ci` yourself before opening a PR. The secret scan is separate and optional. `just hooks` installs a copy of that scan, which needs `gitleaks` on your `PATH`, into your clone. It covers `git commit` only, `--no-verify` skips it, and it's a convenience, not a boundary. `just secret-scan` runs the full history and tree scan by hand.
+The tests use Go's `testing` package with no assertion library, and `jwt_test.go` also uses `golang-jwt`. GitHub is mocked with `httptest` and RSA keypairs are generated in process. Three tests skip unless both `OP_SERVICE_ACCOUNT_TOKEN` and `SIGIL_TEST_OP_KEY_REF` are set: the end-to-end path, the whole-binary check that a token doesn't reach stderr, and the whole-binary check of `token --landing`, where a verified grant puts the token on stdout alone and caches nothing, and a widened grant prints no token and is revoked. The two CLI tests that drive the binary under `script` also skip off macOS. The default run does check stderr on `sigil get`'s cache-hit path through the real binary, and on the one function that writes credentials, but a run without real 1Password credentials hasn't exercised a live mint. A GitHub workflow runs `just ci` (vet, format, tests and `govulncheck`) on pull requests, on pushes to `main` and once a week; the three 1Password-gated tests do not run there. Run `just ci` yourself before opening a PR. The secret scan is separate and optional. `just hooks` installs a copy of that scan, which needs `gitleaks` on your `PATH`, into your clone. It covers `git commit` only, `--no-verify` skips it, and it's a convenience, not a boundary. `just secret-scan` runs the full history and tree scan by hand.
 
 ## License
 
