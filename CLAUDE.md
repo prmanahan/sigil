@@ -55,12 +55,12 @@ just check
 ```
 
 Chains `vet` → `fmt-check` → `test` (`go vet ./...`, `test -z "$(gofmt -l .)"`,
-`go test ./...`). **Measured 2026-12-15: all green, exit 0
-(`go test -count=1 -v ./...`). 266 top-level tests pass, 3 skip, 0 fail.**
+`go test ./...`). **Measured: all green, exit 0
+(`go test -count=1 -v ./...`). 270 top-level tests pass, 3 skip, 0 fail.**
 ⚠ **State the counting method, because it has already drifted once**: this number is
 top-level only — `go test -count=1 -v ./...` then `grep -c '^--- PASS'` and `'^--- SKIP'`,
-which counts neither subtests nor `TestMain`. The tree holds 270 `func Test` (`cat *_test.go | grep -c '^func Test'`); one is `TestMain`,
-leaving 269 top-level tests = 266 pass + 3 skip (2026-12-15, same method). The three skips are
+which counts neither subtests nor `TestMain`. The tree holds 274 `func Test` (`cat *_test.go | grep -c '^func Test'`); one is `TestMain`,
+leaving 273 top-level tests = 270 pass + 3 skip (same method). The three skips are
 `TestCLI_HelperGet_ValidGitHubPath`, `TestCLI_LeakScan_TokenNotInStderr` and
 `TestCLI_Landing_LeakScan_TokenOnStdoutOnly`, all gated on the 1Password variables.
 **`just ci` is `check` plus `govulncheck`, and it is what GitHub runs** (`.github/workflows/ci.yml`, on
@@ -69,7 +69,7 @@ leaving 269 top-level tests = 266 pass + 3 skip (2026-12-15, same method). The t
 go1.26.11 it exited 0 (14:54:44 to 14:54:59, "Your code is affected by 0 vulnerabilities").
 **Measured locally 2026-12-15:** `just ci` on go directive 1.26.12 (the go command fetched go1.26.12 under
 GOTOOLCHAIN auto; local Go was 1.26.11) exited 0, 17:11:38 to 17:13:12 UTC, "Your code is affected by 0
-vulnerabilities"; the test count is the headline figure above.
+vulnerabilities".
 **Measured on GitHub 2026-11-18 (`gh run list --repo prmanahan/sigil --workflow CI`, `gh run view <id> --json jobs`):**
 both jobs (`ci (ubuntu-latest)`, `ci (macos-latest)`) passed on the 2026-11-11 `push` to `main`, the 2026-11-16 weekly
 `schedule` run, and PR #11 (2026-11-18, rebase-merged as 2fb8fac, both required checks green). The one red run, the
@@ -475,6 +475,10 @@ in the README.
 - **No `set -e`, no locale assignment, and the only `export` is the restore of `GODEBUG` and
   `SIGIL_GITHUB_API_URL` (below).** The real `gh` must get the caller's environment unchanged apart
   from FD-4's list (FD-7).
+- **`shim_postcapture_test.go` derives every command run after the token capture and checks
+  `shimPostCaptureCommands` against it**; it parses only the grammar the shim uses and fails on the rest.
+  It also fails on a missing `command` prefix, and refuses `trap`, `eval`, `alias`, `.`, a variable as a
+  command name and `command` with an option anywhere in the script.
 - **The static check is lexical and says so.** `shim_static_test.go` fails closed on syntax it does not
   understand (backticks, line continuations), so a harmless-looking rewrite of the script may need the
   check taught the new shape first. Its 20 seeded copies are anchored on the script's exact lines; an
