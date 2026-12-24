@@ -39,7 +39,7 @@ Flat `package main` at the repo root. No `cmd/`, no `internal/`, no subpackages.
 | `shim/gh` | The `gh` shim for agent sessions: a POSIX `#!/bin/sh` script, run in place by the tests and deployed by hand (not by any recipe). It resolves the session's repository from the harness process (`CLAUDE_PID` → `lsof` cwd → the clone's `origin`), mints through `sigil-helper token --landing`, and `exec`s the real `gh` with the token in that one child's environment. It is a control on a trust boundary and a **control surface**: review a change to it as one, and widen narrowly. Invariants and traps are in *The `gh` shim*, below |
 | `shim/check-gh-shim` | S7's one command (spec R-28): a POSIX `#!/bin/sh` script, run in place, that checks the deployed `gh` against HEAD's committed `shim/gh` by git object id (the same bytes, as `git hash-object` names them), runs the pin canary and the login check through it. Usage `check-gh-shim <owner/repo> <clone-path>`; exit 0 pass, 1 fail, 2 inconclusive. A **control surface**, like the shim. See *`check-gh-shim`*, below. Tests: `shim_check_test.go` |
 | `shim_*_test.go` | The shim's tests (`package main_test`). `shim_harness_test.go` builds a fixture per test: fakes for `sigil-helper`, the real `gh` and (on Linux) `lsof`, a fake harness process, and a PATH and environment built from scratch. `shim_static_test.go` is the lexical check of R-14 over the script's text, with its 20 seeded copies; `shim_secret_test.go` holds the three *macOS runtime* tests |
-| **Control surfaces** | `.githooks/`, `.githooks/gitleaks-tree.toml` and `.gitleaksignore` decide what the secret scan sees or suppresses; `.github/**`, the justfile's `ci`/`check`/`test`/`vet`/`fmt-check` recipes and the `go` line in `go.mod` decide what CI checks, because under `pull_request` a PR's own workflow and justfile define its check. A change to any of them is a change to a control: review it as one, and widen narrowly (never disable) |
+| **Control surfaces** | `.githooks/`, `.githooks/gitleaks-tree.toml` and `.gitleaksignore` decide what the secret scan sees or suppresses; `.github/**`, the justfile's `ci`/`check`/`test`/`vet`/`fmt-check` recipes and the `go` line in `go.mod` decide what CI checks, because under `pull_request` a PR's own workflow and justfile define its check. The `gh` shim's `SessionStart` hook entry, in the user-level `~/.claude/settings.json` (outside this repository; its text is in the README), decides whether agent sessions reach the shim at all, and it fails open and silently: an edit to it adds or removes that one entry and never restores the whole file. A change to any of them is a change to a control: review it as one, and widen narrowly (never disable) |
 
 ⚠ **`unexported` buys nothing here.** One package, no import boundary — every identifier is
 reachable from every file. Invariants that read as "enclosed" are enclosed by *convention*.
@@ -428,7 +428,11 @@ Stated in `main.go`'s header comment. Each names what breaking it costs.
 ## The `gh` shim (`shim/gh`) — do not regress these
 
 Not wired into any session until a hand deploy; the spec is `docs/specs/lead-session-gh-token.md`
-(R-8 to R-24, R-39).
+(R-8 to R-24, R-39). The wiring is one user-level `SessionStart` hook entry that prepends the shim
+directory through `CLAUDE_ENV_FILE`, with no matcher and no condition; no shell start-up file is
+edited (R-25). ⛔ **The hook entry is a control surface:** review a change to it as one. A session it
+misses runs the real `gh` and nothing reports it. Deploy, reversal and the guarded settings edit are
+in the README.
 
 - **The token reaches `gh` only as an assignment prefix on the final `exec`.** Never argv, never
   printed, never in a file. The token variable is `_sgs_tok`, not `GH_TOKEN`; `GH_TOKEN`
@@ -455,7 +459,8 @@ Not wired into any session until a hand deploy; the spec is `docs/specs/lead-ses
   the inequality, but the 182 and 154 tests name the numbers). The marker (`<UTC date>.warned`, one
   line `<time>\t<N>`, `0600`) is created with noclobber, so the shim that creates it is the one that
   prints. An unwritable record skips the check (R-22); a failure inside it prints one
-  `gh shim: volume:` line and continues. The marker's reader is parked, human-noticed, monthly (D14).
+  `gh shim: volume:` line and continues. The marker's reader is `MC-1`, the monthly lead-session check (R-50):
+  parked, human-noticed, at least monthly.
   **One UTC day per call:** `_sgs_day` is read once, before step 3's first possible record, and names
   the record's file, the count's file and the marker. A call crossing UTC midnight therefore writes
   and counts in one file; only the line's own time field, read when it is written, can name the next
@@ -522,7 +527,7 @@ Not wired into any session until a hand deploy; the spec is `docs/specs/lead-ses
 
 ## `check-gh-shim` (`shim/check-gh-shim`) — S7's one command
 
-Invocation, pinned by T7 (plan D16; T8 and the monthly run call it this way):
+Invocation, pinned by T7 (plan D16; T8 and `MC-1`, the monthly lead-session check of R-50, call it this way):
 `shim/check-gh-shim <owner/repo> <clone-path>`, both positional. `<clone-path>` is a clone of a
 **different** repository, and the command runs from a working directory inside it. Exit 0 pass,
 1 fail, 2 inconclusive; a non-zero exit puts one line `check-gh-shim: <check>: <reason>` on stderr,
@@ -614,7 +619,8 @@ resolve from inside the clone, so the command does not start.
   expected-repository comparison) and `printf` (the CR and tab values) are prefixed, and
   `TestCheck_Hardening_ExportedFunctionCannotReplaceACommandADecisionRidesOn` pins `awk` and `tr`
   (not `printf`: reasoned, not run).
-- **Not wired:** nothing runs it but the lead, by hand, and `just check`'s tests. A change to it is a
+- **Not wired:** nothing runs it but the lead, by hand (once for S7, then in each `MC-1` run), and
+  `just check`'s tests. A change to it is a
   change to a control; review it as one.
 
 ## Per-repo gotchas

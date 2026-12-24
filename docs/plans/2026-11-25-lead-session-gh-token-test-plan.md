@@ -1,6 +1,6 @@
 ---
 test_plan: lead-session-gh-token
-status: active
+status: archived  # superseded by docs/plans/2026-12-24-lead-session-gh-token-test-plan.md
 author: Glitch
 derived_from:
   - docs/specs/lead-session-gh-token.md (locked, blob 725bf343a3ff06fb2136321c6050725033b32c27)

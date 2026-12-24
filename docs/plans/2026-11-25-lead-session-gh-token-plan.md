@@ -1,6 +1,6 @@
 ---
 plan: lead-session-gh-token
-status: active
+status: archived  # superseded by docs/plans/2026-12-24-lead-session-gh-token-plan.md
 author: Wyrd
 task: "#4741 in the maintainer's tracker"
 epic: "#4734 in the maintainer's tracker"
