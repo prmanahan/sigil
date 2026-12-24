@@ -39,7 +39,7 @@ Flat `package main` at the repo root. No `cmd/`, no `internal/`, no subpackages.
 | `shim/gh` | The `gh` shim for agent sessions: a POSIX `#!/bin/sh` script, run in place by the tests and deployed by hand (not by any recipe). It resolves the session's repository from the harness process (`CLAUDE_PID` → `lsof` cwd → the clone's `origin`), mints through `sigil-helper token --landing`, and `exec`s the real `gh` with the token in that one child's environment. It is a control on a trust boundary and a **control surface**: review a change to it as one, and widen narrowly. Invariants and traps are in *The `gh` shim*, below |
 | `shim/check-gh-shim` | S7's one command (spec R-28): a POSIX `#!/bin/sh` script, run in place, that checks the deployed `gh` against HEAD's committed `shim/gh` by git object id (the same bytes, as `git hash-object` names them), runs the pin canary and the login check through it. Usage `check-gh-shim <owner/repo> <clone-path>`; exit 0 pass, 1 fail, 2 inconclusive. A **control surface**, like the shim. See *`check-gh-shim`*, below. Tests: `shim_check_test.go` |
 | `shim_*_test.go` | The shim's tests (`package main_test`). `shim_harness_test.go` builds a fixture per test: fakes for `sigil-helper`, the real `gh` and (on Linux) `lsof`, a fake harness process, and a PATH and environment built from scratch. `shim_static_test.go` is the lexical check of R-14 over the script's text, with its 20 seeded copies; `shim_secret_test.go` holds the three *macOS runtime* tests |
-| **Control surfaces** | `.githooks/`, `.githooks/gitleaks-tree.toml` and `.gitleaksignore` decide what the secret scan sees or suppresses; `.github/**`, the justfile's `ci`/`check`/`test`/`vet`/`fmt-check` recipes and the `go` line in `go.mod` decide what CI checks, because under `pull_request` a PR's own workflow and justfile define its check. The `gh` shim's `SessionStart` hook entry, in the user-level `~/.claude/settings.json` (outside this repository; its text is in the README), decides whether agent sessions reach the shim at all, and it fails open and silently: an edit to it adds or removes that one entry and never restores the whole file. A change to any of them is a change to a control: review it as one, and widen narrowly (never disable) |
+| **Control surfaces** | `.githooks/`, `.githooks/gitleaks-tree.toml` and `.gitleaksignore` decide what the secret scan sees or suppresses; `.github/**`, the justfile's `ci`/`check`/`test`/`vet`/`fmt-check` recipes and the `go` line in `go.mod` decide what CI checks, because under `pull_request` a PR's own workflow and justfile define its check. The `gh` shim's `SessionStart` hook entry, in the user-level `~/.claude/settings.json` (outside this repository; its text is in the README), decides whether agent sessions reach the shim at all, and it fails open and silently: an edit to it adds or removes that one entry and never restores the whole file. The first two statements of `~/.local/bin/sigil-helper`, also outside this repository, keep the service-account token and sigil's GitHub tokens off stderr and its sign-in on GitHub, and their loss is silent until the lead's read-back (R-50 item 3). A change to any of them is a change to a control: review it as one, and widen narrowly (never disable) |
 
 ⚠ **`unexported` buys nothing here.** One package, no import boundary — every identifier is
 reachable from every file. Invariants that read as "enclosed" are enclosed by *convention*.
@@ -240,10 +240,16 @@ Three pieces outside the repo, and the repo is useless without them.
    writes `./sigil` into the repo (gitignored); the deployed copy is placed by hand. **Nothing
    detects divergence between source and deployed binary** — a green `just check` says nothing
    about what is actually on disk at that path.
-2. **`~/.local/bin/sigil-helper`** — a three-line wrapper that reads the 1Password
-   service-account token from the macOS Keychain, exports it, and `exec`s the binary. Its whole
-   job is the env-var injection sigil deliberately refuses to do itself, keeping the Keychain
-   dependency out of the Go binary.
+2. **`~/.local/bin/sigil-helper`** — a short `#!/bin/sh` wrapper whose first two statements must
+   stay `set +x +v +a` and `unset GODEBUG SIGIL_GITHUB_API_URL`, in that order. Without the first, an
+   inherited `SHELLOPTS=xtrace` prints the service-account token to stderr. Without the second,
+   `GODEBUG=http2debug=2` makes sigil's HTTP client log the App JWT and the start of GitHub's reply
+   there, and the URL variable sends the App JWT to a host the caller chose. Only the lead's
+   read-back of the `#!/bin/sh` line and both statements would notice a loss (R-50 item 3: parked,
+   human-noticed, at least monthly and whenever the wrapper is replaced; it already runs, before the
+   rest of `MC-1`). The wrapper then reads the 1Password service-account token from the macOS
+   Keychain, exports it, and `exec`s the binary. The rest of its job is the env-var injection sigil
+   deliberately refuses to do itself, keeping the Keychain dependency out of the Go binary.
 3. **The repo's own `.git/config`** — registers the helper for `https://github.com` and sets
    `useHttpPath = true`, alongside the `origin` remote. ⛔ **Per-clone and never committed**, so it
    does not travel with the repository — see *Remotes*. ⚠ A global `includeIf` arrangement scoped
@@ -439,10 +445,11 @@ in the README.
   takes it in the hand-off only. ⛔ **Do not call `env` in the script**: `env GH_TOKEN=… gh` puts the
   token on `env`'s argv, where `ps` shows it.
 - **`set +x +v +a` is the first statement, and the first line is exactly `#!/bin/sh`.** An inherited
-  `SHELLOPTS=xtrace` would trace the helper's service-account token, and `allexport` would export the
-  token variable to every child. Both are *macOS runtime* only: Linux `dash` ignores `SHELLOPTS`, so
-  CI's Linux job skips the three tests that prove it. ⚠ **CI runs `go test` without `-v`, so a skip is
-  invisible there**: read the macOS `-v` output as the spec's "Where each criterion runs" says.
+  `SHELLOPTS=xtrace` would trace the landing token, and the service-account token too in a wrapper that
+  has lost its own `set +x +v +a`; `allexport` would export the token variable to every child.
+  Both are *macOS runtime* only: Linux `dash` ignores `SHELLOPTS`, so CI's Linux job skips the three
+  tests that prove it. ⚠ **CI runs `go test` without `-v`, so a skip is invisible there**: read
+  the macOS `-v` output as the spec's "Where each criterion runs" says.
 - **`unset _sgs_tok` before the capture is load-bearing.** A variable of that name that
   arrived exported would otherwise keep its export mark and carry the token to the children the
   shim starts before the `exec`. `TestShim_R14_InheritedExportOfTheTokenVariable` fails without it.
@@ -486,6 +493,13 @@ in the README.
 - **Known gap, accepted:** R-12's exactly-one-line holds up to trailing empty lines: command
   substitution strips them, and R-14's capture shape forecloses checking. The same applies to the
   `origin` read. Accepted by the maintainer as a spec erratum, 2026-11-25.
+- **Accepted risk, above the bar (`RISK-E`, register entry `R-0005`):** the `command` prefixes and
+  `unset -f command` (below) are not full protection. Between that `unset` and the token capture the
+  script runs unprefixed `[` tests and one `read`, so under bash an exported function with either name
+  can define a new `command` and reach the token, or turn tracing back on, after which only the
+  wrapper's own `set +x +v +a` keeps the service-account token off stderr; one named `sigil-helper`
+  runs at the capture itself. What `shim/gh` does stays as it is by the
+  maintainer's ruling.
 - **R-39 compares file identity only** (`-ef`, plus a `[ -e "$0" ]` guard because `-ef` answers
   false, not an error, for a path it cannot stat). A real-`gh` path that is a wrapper running `gh`
   from `PATH` re-enters the shim and mints on every pass. That limit is recorded, not checked.
@@ -510,12 +524,13 @@ in the README.
     (`TestShim_InternalNamesAreNotExportedToGH` derives the names from the script, fails on one without
     the prefix and on a miss in the `unset` line). A new variable takes the prefix and joins the line.
   - **`command` in front of every command that runs after the token capture**, so an exported shell
-    function of that name (bash imports `BASH_FUNC_name%%`; dash does not) cannot read the token
-    variable; and **`unset -f command`** right after `set +x +v +a`, because bash lets an exported
+    function of that name (bash imports `BASH_FUNC_name%%`; dash does not) is not run with the token
+    variable in reach, unless a function planted earlier has redefined `command` (`RISK-E`, above); and
+    **`unset -f command`** right after `set +x +v +a`, because bash lets an exported
     function replace `command` itself (measured 2026-11-25, macOS `/bin/sh`; Warden measured that the
-    unset closes it under bash 3.2 and is harmless under dash). `export` needs no prefix: a special
-    builtin is found before a function in posix mode (measured: the shadowing test's control copy
-    cannot make an `export` function run).
+    unset removes an imported `command` under bash 3.2 and is harmless under dash).
+    `export` needs no prefix: a special builtin is found before a function in posix mode (measured: the
+    shadowing test's control copy cannot make an `export` function run).
   - **The clock's two readings are digits, checked before the arithmetic**, because a value such as
     `x[$(cmd)]` runs `cmd` there, and a leading zero (`0?*` arm) is refused too, because `08` aborts
     `$(( ))` with no class line. The same arm guards the minted count. A bad reading is refused as

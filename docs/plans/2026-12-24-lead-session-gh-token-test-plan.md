@@ -6,8 +6,8 @@ task: "#4741 in the maintainer's tracker"
 supersedes: docs/plans/2026-11-25-lead-session-gh-token-test-plan.md
 plan: docs/plans/2026-12-24-lead-session-gh-token-plan.md (T16; read by T17, T19 and T21)
 derived_from:
-  - docs/specs/lead-session-gh-token.md (locked, blob 92f09733dab43c3d479c54da13eb308f7e73eaa8)
-  - docs/intent/lead-session-gh-token-frame.md (blob a3782d0c37d8e5dc982cf12725539eed99a9163f, as the spec pins it)
+  - docs/specs/lead-session-gh-token.md (locked, blob f2d423e114027f0390b14bb7ad10c93ab2ad7529)
+  - docs/intent/lead-session-gh-token-frame.md (blob 29d1dcfb1af368cb7a85b23b43e0b1e27f14d48d, as the spec pins it)
 code_read: "the landed tests, shim/gh and shim/check-gh-shim, for the coverage map (section 4) and findings OB-2 and OB-11"
 ---
 
@@ -95,7 +95,7 @@ The lead accepted the handling of all fourteen rows. The "lead's answer" column 
 | empty `HOME` gives `home`; no path gives `real-gh` | `TestShim_R9_FailureClassPrefixesAndStepOrder` | both calls |
 | no path, outside a clone, gives `real-gh`; swapped copy gives `no-repo` | `TestShim_R9_FailureClassPrefixesAndStepOrder` | call and control copy |
 | a failure in steps 1 to 5 never starts `gh` | `TestShim_R17_HomeValuesRefused`, `TestShim_R10_RealGHPathRejected`, `TestShim_R39_RealGHPathIsTheShimItself`, `TestShim_R18_SessionRepositoryRefuses`, `TestShim_R11_AuthAndExtensionSubcommandsRefused`, `TestShim_R12_MintOutputValidation` | each refusal goes through `expectRefused`, which asserts zero `gh` runs |
-| exported function does not run | `TestShim_L1_ExportedFunctionCannotReplaceACommandWhileTheTokenIsInScope` (macOS only) | every listed name, each with a control that reads the token |
+| exported function does not read the token | `TestShim_L1_ExportedFunctionCannotReplaceACommandWhileTheTokenIsInScope` (macOS only) | every listed name: exit 0 and no token in the function's file, each with a control copy whose function reads the token |
 | the list is reconciled | **T17** | not landed |
 | clock `08` or non-digits gives `mint-failed`; count `08` gives a volume line | `TestShim_L1_LeadingZeroIsRefusedWithItsClassLine`, `TestShim_L1_ClockOutputThatIsNotDigitsIsRefusedBeforeArithmetic` | both readings and the count, with controls for `08` |
 

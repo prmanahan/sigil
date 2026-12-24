@@ -9,20 +9,20 @@ base: 148b6480274b191a5caaec3fc75f2722c6defdef
 supersedes: docs/plans/2026-11-25-lead-session-gh-token-plan.md
 specs:
   - path: docs/specs/lead-session-gh-token.md
-    spec_version: "2ab7c13b503b93581abf0a05d5b87bbf15ce27bb blob 92f09733dab43c3d479c54da13eb308f7e73eaa8"
+    spec_version: "c9de4b2d6e6087d1283c214e38f64322828dafa0 blob f2d423e114027f0390b14bb7ad10c93ab2ad7529"
 ---
 
 # Plan: Narrowed GitHub token for lead sessions' `gh` work, re-cut
 
 ## Purpose
 
-This plan carries the locked spec `docs/specs/lead-session-gh-token.md` (lock commit `2ab7c13b503b93581abf0a05d5b87bbf15ce27bb`, blob `92f09733dab43c3d479c54da13eb308f7e73eaa8`) from what is already on `main` to done: unattended agent sessions open and merge pull requests on their own repository without the maintainer, at least privilege.
+This plan carries the locked spec `docs/specs/lead-session-gh-token.md` (lock commit `c9de4b2d6e6087d1283c214e38f64322828dafa0`, blob `f2d423e114027f0390b14bb7ad10c93ab2ad7529`) from what is already on `main` to done: unattended agent sessions open and merge pull requests on their own repository without the maintainer, at least privilege.
 
 **It supersedes `docs/plans/2026-11-25-lead-session-gh-token-plan.md`**, which was cut against the spec before its amendment. No task in that plan is dispatched any more. The old file stays in place, because landed tests, `shim/check-gh-shim` and `CLAUDE.md` cite its decisions (D20).
 
 **Form.** Full form. Task and decision numbers continue the old plan's, from `T16` and `D20`, so an old `T12` or `D16` cited in code still means one thing. `R-N` is the spec's requirement id. `FD-n`, `LT-n`, `KG-n`, `RR-n`, `ED-n`, `DEF-1`, `MC-1` and `RISK-x` keep the Frame's meaning. `MG-n` is a maintainer gate and `SG-n` a spec gap, both defined here.
 
-**Read with it.** The spec; the Frame `docs/intent/lead-session-gh-token-frame.md`, whose blob on `main` is the one the spec pins (`a3782d0c37d8e5dc982cf12725539eed99a9163f`); and the intake `docs/intent/lead-session-gh-token.md`.
+**Read with it.** The spec; the Frame `docs/intent/lead-session-gh-token-frame.md`, whose locked blob is the one the spec pins (`29d1dcfb1af368cb7a85b23b43e0b1e27f14d48d`); and the intake `docs/intent/lead-session-gh-token.md`.
 
 ## State of the trunk
 
@@ -59,15 +59,21 @@ Read at the base commit from files, git objects and the task's record. No build,
 - The spec has the builder record exactly three *macOS runtime* test names, and the lead read their `-v` output. The tests exist; no record names them. T17 closes this.
 - R-5's skip-gated test exists and has no recorded run with 1Password. T20 closes this.
 
+**The re-lock of 2026-12-24** came after the reading above, and this plan is re-pinned to it. The live ids are the same 42. It reaches the tasks as follows:
+
+- R-9: the exported-function criterion now says what `TestShim_L1_ExportedFunctionCannotReplaceACommandWhileTheTokenIsInScope` asserts, so the landed test meets it as it stands. R-10, R-13 and R-39 changed in wording or citation only. No landed task is reopened.
+- `shim/gh` changed in comments only, so its blob is now `c5002fcbd302c6a66f4700ddb864b7fcbfdce20a`. T20 places that file (D27).
+- R-50 item 3 gains a read-back of the deployed `sigil-helper`, due from 2026-12-24 and so before `MC-1` begins (T20, D32).
+
 **Live state**, read on 2026-12-24:
 
-- The deployed shim file has the same git blob as `shim/gh` at the base, `14b3ed83a117c26ce6dbab567b47a07897d401a9`.
+- The deployed shim file has the same git blob as `shim/gh` at the base, `14b3ed83a117c26ce6dbab567b47a07897d401a9`. That is no longer the landed file.
 - Neither `~/.zshrc` nor the user-level harness settings names its directory, so no session reaches it.
 - The kept prior `sigil` binary is present. Its hash was not re-read here.
 
 ## Not planned
 
-None. The spec set has one member, `docs/specs/lead-session-gh-token.md`, enumerated with `git ls-files -- 'docs/specs/*'`. It passes both limbs of the lock test: the tag resolves to `2ab7c13b503b93581abf0a05d5b87bbf15ce27bb`, and `git diff --quiet` against the tag exits 0.
+None. The spec set has one member, `docs/specs/lead-session-gh-token.md`, enumerated with `git ls-files -- 'docs/specs/*'`. It passes both limbs of the lock test: the tag resolves to `c9de4b2d6e6087d1283c214e38f64322828dafa0`, and `git diff --quiet` against the tag exits 0.
 
 ## Not covered
 
@@ -114,7 +120,7 @@ Each needs the maintainer's own go when it is reached. The spec's approval cover
 | R-36 | T24 | T21 (S4's pre-removal control; S5 if carried there) |
 | R-38 | T19 | T20 (the walk) |
 | R-49 | T22 | T21 (the found-login report); T24 (the measured reading, which decides "met") |
-| R-50 | T20 (the standing task) | D32 (the monthly runs) |
+| R-50 | T20 (the standing task, and the wrapper read-back until the entry is placed) | D32 (the monthly runs) |
 
 ## Tasks
 
@@ -127,7 +133,7 @@ Each needs the maintainer's own go when it is reached. The spec's approval cover
 - **What:** Glitch re-cuts the test plan from the amended spec and the Frame, before any build task. For the landed ways in it traces each amended criterion to the landed test that covers it, by test name only. For the hook, the login's removal and the run with nobody present it states the observable, the positive control and the result that counts as inconclusive.
 - **Reaches:** nothing runnable. It is the input to T17, T19 and T21.
 - **Acceptance Criteria:**
-  - [ ] The test plan is on `main` at `docs/plans/2026-12-24-lead-session-gh-token-test-plan.md`, pinned to blob `92f09733dab43c3d479c54da13eb308f7e73eaa8`, before T17 or T18 is dispatched (D26).
+  - [ ] The test plan is on `main` at `docs/plans/2026-12-24-lead-session-gh-token-test-plan.md`, before T17 or T18 is dispatched (D26). It is pinned to the locked spec's blob, `f2d423e114027f0390b14bb7ad10c93ab2ad7529` since the re-lock of 2026-12-24.
   - [ ] It says it supersedes the 2026-11-25 test plan, and every `TP-` id cited in a landed test keeps its meaning; a new scenario takes an unused id (D26).
   - [ ] Each gate criterion of R-9, R-22, R-23 and R-28 maps to a landed test's name or to T17. One that maps to neither is reported to the lead as a finding, and is not written up as a scenario for a task that does not exist (D25).
   - [ ] It gives each live criterion of R-25, R-26, R-28, R-36, R-45 and R-49 its observable, its control, and what makes it inconclusive (D23).
@@ -210,9 +216,11 @@ Each needs the maintainer's own go when it is reached. The spec's approval cover
   - [ ] R-34: the maintainer's dated confirmation that the usage output carries no secret is recorded before T21 uses a figure.
   - [ ] Decision-levels row "How sigil's own changes land once the wiring is deployed" (R-50's own mint depends on it too): the maintainer's read of the personal installation's repository selection is recorded.
   - [ ] R-27: the shim and then the hook entry go in, each after the maintainer's go for it (`MG-2`), in R-27's order. The coordinator notice is recorded before the shim is placed.
+  - [ ] R-27, R-28: the shim placed is the landed `shim/gh`, not the copy already on the Mac. Before the entry goes in, the deployed file's git blob is recorded and equals that of `shim/gh` at the HEAD it was placed from (`c5002fcbd302c6a66f4700ddb864b7fcbfdce20a` at the re-lock).
   - [ ] R-25 (as deployed): the entry's text passes the same read T18 made of the documented one, and it sits after the entries already there.
   - [ ] R-26: the guarded edit's copy, candidate, byte-identical re-read and rename are recorded, then the three checks after it. A new session's first Bash command, `command -v gh`, prints the shim's path, and its env file holds the prepend. A failed new-session read removes the entry and stops the build on R-25.
   - [ ] R-26: the permission rules containing `sigil` are the same before and after, in both places R-26 names, and the seeded control is found.
+  - [ ] R-50: when the entry is placed, the build's task holds a wrapper read-back (item 3), with its date and result, no more than one month old, and one for each replacement of the wrapper.
   - [ ] R-50: `MC-1`'s standing task is open, in progress, with its due date first in its title.
 - **Test Expectations:** none; this is a live step.
 - **Anchors:** D23, D24, D27, D28, D29, D30, D32
@@ -343,12 +351,12 @@ Each needs the maintainer's own go when it is reached. The spec's approval cover
 | D24 | `MG-1` to `MG-4` are separate asks. Inside `MG-2` the maintainer is asked once for the shim and again for the hook entry, with one test call of the placed shim between them. T20 and T22 notify the uberpuck coordinator first. The harness classifier goes to him only if a reading shows it still refuses the covered merge form (T24). | He took the split form on 2026-12-03, and the placed shim reaches no session until the hook is in. The covered form should need no go, but no reading shows that yet. The settings live outside this repository, so a refusal is his to answer, and an early reading leaves him time. | spec `## Decision levels`, level-3 rows; the lead's brief for this plan |
 | D25 | No new edge-test task. The landed edge tests already drive each way in once: `sigil token --landing`, `shim/gh` and `shim/check-gh-shim`. The amended gate criteria are unit-level cases on the same surfaces. T17's test reads the shim's text, so its implementer writes it. The amended behaviour with a new entry point, the hook, is proven live at T21 from T16's observables. | An edge test drives the artifact and does not repeat unit cases. If T16 finds a gate criterion with no test, the plan is updated in place before T17 starts. | dev-loop `<tests>`, "cover each way in once"; spec `## Out of scope`, no static check of the hook entry's shape |
 | D26 | One test plan, at `docs/plans/2026-12-24-lead-session-gh-token-test-plan.md`, landed before T17 and T18. Existing `TP-` ids are kept. | Landed tests cite those ids. | dev-loop `<tests>`, "A test plan derived from the spec before the build" |
-| D27 | From 2026-12-03, `LT-1`, `LT-8` and R-37's copy stand, by the maintainer's ruling. The placement entry is the one recorded on 2026-12-22. Every other reading of that day is taken again, the shim's placement and the B pre-check included. | The spec's level-3 row says so. The shim is placed again though its bytes match, so that the placement, its record and the go belong to one run. | spec `## Decision levels`, "Which live results of 2026-12-03 stand"; P-CheckCoversTheClaim |
+| D27 | From 2026-12-03, `LT-1`, `LT-8` and R-37's copy stand, by the maintainer's ruling. The placement entry is the one recorded on 2026-12-22. Every other reading of that day is taken again, the shim's placement and the B pre-check included. | The spec's level-3 row says so. The shim is placed again so that the placement, its record and the go belong to one run, and because the copy already there is an older blob than the landed `shim/gh`, which R-28's byte comparison would fail. | spec `## Decision levels`, "Which live results of 2026-12-03 stand"; P-CheckCoversTheClaim |
 | D28 | All planned pull requests land before T20. A later fix lands through the shim; with the shim broken, the route is the spec's: R-27's reversal before the login's removal, the maintainer's web merge after it. | Planned work then never depends on the control it is changing. | spec `## Decision levels`, "How sigil's own changes land once the wiring is deployed" |
 | D29 | T20 and T21 are one attended sitting. The convergence is T21. | T20 alone leaves a safe state, since its own new-session check passes and it can be reversed. But it puts every session on a route whose range is unread until T21. | V-Reversibility, "Name a mitigation path before committing to a change" |
 | D30 | No code toggle. The hook entry is the switch, placed last and removed first. | Nothing unfinished is exposed before T20. | dev-loop `<slicing>`; spec `## First real run`, "a lead-held gate, not a code toggle" |
 | D31 | Mutation testing is neither priced nor wired here. T17's target is a convention, not a gate. | A tool would be a new dependency, and none is approved. | spec `## Decision levels`, "Any new dependency" |
-| D32 | The plan opens `MC-1`'s standing task (T20) and stops there. The runs are a standing procedure on that task. One that falls due while the build is open is made and recorded there, and never waits for the build. | R-50 parks it, human-noticed, monthly, with no enforcement. | spec R-50; P-Defer |
+| D32 | The plan opens `MC-1`'s standing task (T20) and stops there. The runs are a standing procedure on that task. One that falls due while the build is open is made and recorded there, and never waits for the build. The wrapper read-back (item 3) starts earlier, on 2026-12-24: until the entry is placed the lead makes it at least monthly and at each replacement of the wrapper, and records it on the build's task. | R-50 parks it, human-noticed, monthly, with no enforcement. The read-back starts first because git already calls the wrapper. | spec R-50; P-Defer |
 | D33 | `NO-TASK`: later runs with nobody present, and any starter for them. Reason: the spec builds none. `MG-4` still governs each one. | A scheduled start is a new unattended loop and the maintainer's call. | spec `## Decision levels`, "What starts a later run with nobody present" |
 | D34 | `NO-TASK`: changes to reads-per-mint, the daily limit or the counting window. Reason: each fires on a live result that may never occur. | When one does, its own row gives the steps. | spec `## Decision levels`, the level-4 rows and the counting-window row |
 | D35 | `NO-TASK`: a walking skeleton or `verify-smoke`. Reason: sigil already runs, and the gate recipes are out of scope. Adoption is task #4963 in the maintainer's tracker. | — | spec `## Out of scope`, the justfile recipes |

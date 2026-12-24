@@ -65,3 +65,33 @@ Above-the-bar risks the maintainer accepted or deferred, one entry each, numbere
   - **Ratings:** confirmed by Warden, 2026-12-22. After the removal, with no later login of his: medium/low, below the bar.
   - **Worst-case reduction:** trimming his `gh` login (dropping `admin:org`, `delete_repo` and `gist`) is superseded by the removal unless he wants it earlier; `repo` and `workflow` would stay, so the rating would not change.
 - **Review date:** not stated in the Frame
+
+## R-0005: Code planted under the maintainer's user reaches the helper's secrets
+
+- **Status:** accepted
+- **Date signed off:** 2026-12-24
+- **Signed off by:** the maintainer. His choice, verbatim: "1", the option put as "Accept both as above-the-bar risks (recommended)." The answer covers this entry and `R-0006`. Not chosen: "Build protection first", a separate user account or sandbox for agents, which would hold up the live run [inherited from the lead].
+- **Rating:** medium/high — above the bar
+- **Actor:** ACTOR-1, and ACTOR-3 through it; ACTOR-2 as a reader of the transcript
+- **DFD element:** P-1, P-2, DS-7
+- **STRIDE category:** I
+- **Architecture session:** `docs/intent/lead-session-gh-token-frame.md`, `## Accepted and deferred risks`, `RISK-E`
+- **Rationale:** Code planted on purpose in the environment of the shim or the wrapper (an exported shell function, or a program placed earlier on `PATH`), named for a command either script runs, can read the landing token or the service-account token and put it in the session transcript [measured by Warden, 2026-12-24, on stand-in scripts with made-up secrets, not on the shim or the wrapper]. Likelihood is medium because it needs an adversary and the route is open today. Impact is high because it has the reach of the Frame's `RR-6`, and the service-account token does not expire after an hour. The same actor can already run `security` and print the same token into the same transcript (the Frame's `RR-6` and `RR-7`, accepted as `R-0002`), so no proposed control would stop anyone.
+- **Trigger (deferred only):** not applicable. Ending event: agent sandboxing, as for `R-0001`.
+- **Compensating controls (if any):** none
+- **Review date:** not stated in the Frame
+
+## R-0006: A session names the binary that holds the one-hour token
+
+- **Status:** accepted
+- **Date signed off:** 2026-12-24
+- **Signed off by:** the maintainer. His choice, verbatim: "1", the option put as "Accept both as above-the-bar risks (recommended)." The answer covers this entry and `R-0005`, which records what was not chosen.
+- **Rating:** medium/high — above the bar
+- **Actor:** ACTOR-1, and ACTOR-3 through it
+- **DFD element:** P-1
+- **STRIDE category:** E
+- **Architecture session:** `docs/intent/lead-session-gh-token-frame.md`, `## Accepted and deferred risks`, `RISK-F`
+- **Rationale:** The Frame's `KG-9`, which he signed 2026-11-11 as a known gap at low/high; this entry replaces that signature. The real `gh` path is a standing environment input of the deployed shim, so a session that can only run `gh` can name a binary that then holds the narrowed token and can copy it out for its hour. Likelihood is medium because it needs an adversary and the route is open from the hook entry's placement. Impact is high because a landing token can write to code others build. Any process of this user can already ask for the same token directly (the Frame's `RR-7`, accepted as `R-0002`).
+- **Trigger (deferred only):** not applicable. Ending event: agent sandboxing, as for `R-0001`.
+- **Compensating controls (if any):** none
+- **Review date:** not stated in the Frame

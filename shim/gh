@@ -1,8 +1,11 @@
 #!/bin/sh
 set +x +v +a
-# Bash imports an exported function named command, and it would then replace
-# every `command` prefix below, with the token variable in reach. dash imports
-# no functions, so the unset does nothing there.
+# Bash imports exported functions, and one named command would replace every
+# `command` prefix below; this removes it. dash imports none. This is not full
+# protection: before the token capture the main shell runs unprefixed `[` tests
+# and one `read`, and a function with either name can define a new `command` or
+# turn tracing back on. One named sigil-helper runs at the capture itself. That
+# is an accepted risk (RISK-E in the Frame).
 unset -f command
 
 # The gh shim for agent sessions. It resolves the session's repository from the
@@ -12,10 +15,12 @@ unset -f command
 # This file is a control on a trust boundary and fails closed: every step that
 # cannot be evaluated stops the call. Constraints the code does not show:
 #
-# - The first statement is `set +x +v +a`. An inherited SHELLOPTS=xtrace would
-#   otherwise trace the service-account token the helper holds, and
-#   SHELLOPTS=allexport would export the token variable to every child. The
-#   tests in shim_*_test.go pin this, and so does the lexical check there.
+# - The first statement is `set +x +v +a`. It keeps an inherited
+#   SHELLOPTS=xtrace from tracing the token variable, and SHELLOPTS=allexport
+#   from exporting it to every child. The deployed sigil-helper starts with the
+#   same statement (README step 9), so only a wrapper without that line relies
+#   on this one to keep the service-account token out of a trace. The tests in
+#   shim_*_test.go pin this, and so does the lexical check there.
 # - The token lives in one variable that is not GH_TOKEN. GH_TOKEN takes it in
 #   the final exec assignment only. It is never an argument, never printed and
 #   never written to a file. Do not call env here: it would put the token on
@@ -69,8 +74,11 @@ not_regular() { command [ -h "$1" ] || { command [ -e "$1" ] && command [ ! -f "
 # subshell keeps the umask away from the real gh.
 #
 # Every command that can run while the token variable is set goes through
-# `command`, so a shell function of the same name that arrived exported in the
-# environment (bash imports them) is not run with the token in its reach.
+# `command` (special built-ins and the shim's own functions need not), so an
+# exported shell function of the same name (bash imports them) is not run there.
+# That holds only while `command` is still the built-in. An earlier imported
+# function can change that, or turn tracing back on, which would print the
+# token: see the top (RISK-E).
 record() {
   (
     command umask 077
