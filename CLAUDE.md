@@ -165,10 +165,10 @@ GitHub ran 1.26.11 green through the 2026-12-07 weekly run; its 2026-12-15 runs 
 vulnerabilities", with govulncheck's traces running through `exchange.go` (`exchangeInstallationToken` →
 `http.Client.Do`) and `main.go` (`cmdDoctor`); govulncheck traces through `cmdDoctor`, which is not a claim
 that it is reachable in practice. The directive is now 1.26.12 and `just ci` there exited 0 locally on
-2026-12-15; **GitHub's run at 1.26.12 is pending**. ⛔ **The advisories are taken in the installed binary only
-once `~/.local/bin/sigil` is rebuilt at 1.26.12 or later and redeployed by hand** (check with
-`go version ~/.local/bin/sigil`); measured 2026-12-15, the installed binary reports go1.26.11, so the
-directive has reached CI and not the binary git runs. Also in the output: GO-2026-5024, in
+2026-12-15; GitHub's CI passed at 1.26.12 on the push to `main` (run 49603250540, d705b8c) and on the weekly
+schedule run (50834448713). ⛔ **A directive bump reaches the installed binary only by a hand rebuild and
+deploy of `~/.local/bin/sigil`** (check with `go version ~/.local/bin/sigil`); the installed binary reports
+go1.26.12. Also in the control run's output: GO-2026-5024, in
 `golang.org/x/sys/windows` v0.40.0, Windows-only, module-level, no affected package imported (it predates
 this change; bumping `x/sys` is separate upkeep).
 ⚠ **It also runs weekly** (Monday 06:17 UTC, a `schedule` trigger), so an
