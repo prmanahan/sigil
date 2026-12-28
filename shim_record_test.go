@@ -27,9 +27,9 @@ func shimExpectWellFormed(t *testing.T, r shimRecordLine) {
 		t.Errorf("time field %q is not UTC ISO 8601 to the second with a Z suffix", r.time)
 	}
 	switch r.outcome {
-	case "minted":
+	case "minted", "reused":
 		if r.class != "narrowed" {
-			t.Errorf("class = %q for outcome minted, want narrowed", r.class)
+			t.Errorf("class = %q for outcome %s, want narrowed", r.class, r.outcome)
 		}
 	case "mint-failed", "no-repo", "refused":
 		if r.class != "none" {
@@ -59,6 +59,17 @@ func TestShim_R21_EachOutcomeWritesOneWellFormedLine(t *testing.T) {
 		}
 		if len(files) == 1 && strings.TrimSuffix(filepath.Base(files[0]), ".log") != r.time[:10] {
 			t.Errorf("record file %q does not carry the line's UTC date %q", filepath.Base(files[0]), r.time[:10])
+		}
+	})
+	t.Run("reused", func(t *testing.T) {
+		f := newShimFixture(t)
+		f.fixEpoch(shimNow)
+		f.seedStored(shimOwnRepo, shimStoredLine(shimNow-60, shimOwnRepo, f.token))
+		f.mustRun()
+		r := f.expectOneRecord("reused", "fixowner/fixrepo")
+		shimExpectWellFormed(t, r)
+		if r.mintSeconds != "" {
+			t.Errorf("mint_seconds should be empty when no mint was attempted, got %q", r.mintSeconds)
 		}
 	})
 	t.Run("mint-failed", func(t *testing.T) {
@@ -148,9 +159,14 @@ func shimExpectModes(t *testing.T, f *shimFixture) {
 // appended to a copy.
 func TestShim_R21_RecordHoldsNoToken(t *testing.T) {
 	f := newShimFixture(t)
-	f.run("api", "user")
+	f.mustRun()
+	f.mustRun()
+	f.dropStored()
 	f.setHelper("exit 1")
 	f.run("api", "user")
+	if got := strings.Join(f.outcomes(), ","); got != "minted,reused,mint-failed" {
+		t.Fatalf("outcomes = %q; the scan below would not cover all three lines", got)
+	}
 	files, _ := filepath.Glob(filepath.Join(f.recordDir(), "*.log"))
 	if len(files) != 1 {
 		t.Fatalf("expected one record file, got %q", files)
@@ -176,7 +192,8 @@ func TestShim_R21_RecordHoldsNoToken(t *testing.T) {
 }
 
 // R-21: twenty concurrent calls produce twenty well-formed, non-interleaved
-// lines.
+// lines. A call that starts after another has stored reuses, so how many mint
+// is not fixed.
 func TestShim_R21_ConcurrentCallsDoNotInterleave(t *testing.T) {
 	f := newShimFixture(t)
 	const n = 20
@@ -201,14 +218,18 @@ func TestShim_R21_ConcurrentCallsDoNotInterleave(t *testing.T) {
 	if len(recs) != n {
 		t.Fatalf("expected %d record lines, got %d", n, len(recs))
 	}
+	minted := 0
 	for _, r := range recs {
 		shimExpectWellFormed(t, r)
-		if r.outcome != "minted" || r.repo != "fixowner/fixrepo" {
+		if (r.outcome != "minted" && r.outcome != "reused") || r.repo != "fixowner/fixrepo" {
 			t.Errorf("unexpected line %q", r.raw)
 		}
+		if r.outcome == "minted" {
+			minted++
+		}
 	}
-	if len(f.helperCalls()) != n {
-		t.Errorf("each call mints once: helper ran %d times", len(f.helperCalls()))
+	if minted == 0 || len(f.helperCalls()) != minted {
+		t.Errorf("one helper run per minted line: %d minted, helper ran %d times", minted, len(f.helperCalls()))
 	}
 }
 

@@ -278,8 +278,8 @@ func TestCheck_R28_FakesThatBehave_ExitZero(t *testing.T) {
 		t.Errorf("gh calls = %q, want %q", got, want)
 	}
 	calls := c.helperCalls()
-	if len(calls) != 2 {
-		t.Fatalf("helper calls = %d, want 2 (one mint per shim call)", len(calls))
+	if len(calls) != 1 {
+		t.Fatalf("helper calls = %d, want 1 (the canary mints, the login call reuses)", len(calls))
 	}
 	for _, call := range calls {
 		if fmt.Sprint(call) != fmt.Sprint([]string{"token", "--landing", checkExpected}) {
@@ -501,6 +501,90 @@ func TestCheck_R28_FailingHelperWithSeededMintedLine_ExitsOnePinCanary(t *testin
 		t.Errorf("the fake gh ran %d time(s) with a failing helper", n)
 	}
 }
+
+// R-28 pin-canary: the expected repository's stored token is deleted first, so a
+// usable one cannot stand in for a mint. Another repository's file is untouched.
+// Control: a copy without the deletion passes a failing helper's call to gh and
+// fails for want of a minted line with a working one.
+func TestCheck_R28_TheStoredTokenIsDeletedBeforeTheCanary(t *testing.T) {
+	seed := func(c *checkFx) (string, string) {
+		c.fixEpoch(shimNow)
+		c.seedStored(checkExpected, shimStoredLine(shimNow-60, checkExpected, "stored-expected"))
+		other := c.seedStored("otherowner/otherrepo", shimStoredLine(shimNow-60, "otherowner/otherrepo", "stored-other"))
+		return other, mustRead(c.t, other)
+	}
+	untouched := func(t *testing.T, p, want string) {
+		t.Helper()
+		if got := mustRead(t, p); got != want {
+			t.Errorf("another repository's stored token changed: %q", got)
+		}
+	}
+	t.Run("a failing helper exits 1 on pin-canary", func(t *testing.T) {
+		c := newCheckFx(t)
+		other, before := seed(c)
+		c.setHelper("exit 1")
+		res := c.check()
+		expectCheck(t, res, 1, "pin-canary")
+		if n := c.ghRuns(); n != 0 {
+			t.Errorf("gh ran %d time(s) on a stored token", n)
+		}
+		if strings.Contains(res.stdout+res.stderr, "stored-") {
+			t.Errorf("the command printed a stored token")
+		}
+		untouched(t, other, before)
+	})
+	t.Run("a working helper exits 0 and ran once", func(t *testing.T) {
+		c := newCheckFx(t)
+		other, before := seed(c)
+		if res := c.check(); res.exit != 0 {
+			t.Fatalf("exit = %d, want 0; stderr=%q", res.exit, res.stderr)
+		}
+		if n := len(c.helperCalls()); n != 1 {
+			t.Errorf("helper ran %d times, want 1", n)
+		}
+		untouched(t, other, before)
+	})
+	t.Run("control: a copy without the deletion does not mint", func(t *testing.T) {
+		c := newCheckFx(t)
+		seed(c)
+		dir := filepath.Dir(c.committedCmd())
+		p := filepath.Join(dir, "check-gh-shim")
+		text := shimEdit(t, mustRead(t, p), [2]string{checkDeleteLine, strings.Replace(checkDeleteLine, "command rm", "true", 1)})
+		if err := os.WriteFile(p, []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		expectCheck(t, c.check(), 1, "pin-canary")
+		if n := len(c.helperCalls()); n != 0 {
+			t.Errorf("the copy should reuse, helper ran %d times", n)
+		}
+	})
+	t.Run("a path that cannot be deleted exits 1 on pin-canary before any shim call", func(t *testing.T) {
+		c := newCheckFx(t)
+		if err := os.MkdirAll(c.storedPath(checkExpected), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		res := c.check()
+		expectCheck(t, res, 1, "pin-canary")
+		if !strings.Contains(res.stderr, "could not be deleted") {
+			t.Errorf("stderr should give the deletion as the reason, got %q", res.stderr)
+		}
+		expectNoShimCall(t, c)
+	})
+	t.Run("an earlier check that fails deletes nothing", func(t *testing.T) {
+		c := newCheckFx(t)
+		c.seedStored(checkExpected, "kept\n")
+		if err := os.WriteFile(c.deployed, []byte(shimTrackedText(t)+"#\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		expectCheck(t, c.check(), 1, "byte-compare")
+		if got := mustRead(t, c.storedPath(checkExpected)); got != "kept\n" {
+			t.Errorf("the stored file changed: %q", got)
+		}
+	})
+}
+
+// The start of the command's deletion line, for the control copy.
+const checkDeleteLine = `command rm -f -- "$HOME/.cache/sigil/gh-shim/`
 
 // R-28 pin-canary: the corroborating minted line must be stamped at or after the
 // command's start. The shim's own line, written during the call, carries the
@@ -935,8 +1019,9 @@ func TestCheck_R28_LoginCall_ShimLinesPassThroughAndGHErrorsDoNot(t *testing.T) 
 	c := newCheckFx(t)
 	c.fixClock("2030-01-01", "2030-01-01T00:00:00Z")
 	// 180 minted lines: the canary's is the 181st, the login call's the 182nd.
+	// The canary's gh removes the stored token, so the login call mints too.
 	c.seedMintedOn("2030-01-01", 180)
-	c.setCheckGH("echo "+checkExpected, "echo 'gh: login error line' >&2; echo Bot")
+	c.setCheckGH("echo "+checkExpected+"; '"+shimMustLook(t, "rm")+"' '"+c.storedPath(checkExpected)+"'", "echo 'gh: login error line' >&2; echo Bot")
 	res := c.check()
 	if res.exit != 0 {
 		t.Fatalf("exit = %d, want 0; stderr=%q", res.exit, res.stderr)

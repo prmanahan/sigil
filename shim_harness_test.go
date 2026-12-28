@@ -179,7 +179,14 @@ func (f *shimFixture) wrapTool(name string, required bool) {
 	if err != nil {
 		f.t.Fatalf("resolve %s: %v", p, err)
 	}
-	shimWriteExec(f.t, filepath.Join(f.bin, name), "exec '"+abs+"' \"$@\"\n")
+	body := "exec '" + abs + "' \"$@\"\n"
+	if name == "rm" {
+		// The rm found may be a guard that runs the next rm on PATH after itself
+		// (a Claude Code session puts one first). With only the fixture directory
+		// there, its next rm is this wrapper, and it loops until it gives up.
+		body = "PATH='" + filepath.Dir(abs) + ":/usr/bin:/bin' " + body
+	}
+	shimWriteExec(f.t, filepath.Join(f.bin, name), body)
 }
 
 // writeProcLsof is the Linux reader: it answers lsof -a -p PID -d cwd -Fn from

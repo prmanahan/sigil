@@ -1,8 +1,8 @@
 package main_test
 
 // Tests of the gh shim's real-gh path (R-10, R-39), subcommand refusal (R-11),
-// mint (R-12), environment (R-13), argv and exit status (R-15) and per-call
-// minting (R-16).
+// mint (R-12), environment (R-13) and argv and exit status (R-15). The stored
+// token (R-16) is in shim_reuse_test.go.
 
 import (
 	"os"
@@ -127,10 +127,23 @@ func TestShim_R11_AuthAndExtensionSubcommandsRefused(t *testing.T) {
 	for _, argv := range calls {
 		t.Run(strings.Join(argv, " "), func(t *testing.T) {
 			f := newShimFixture(t)
+			f.seedStored(shimOwnRepo, shimStoredLine(shimNow-60, shimOwnRepo, f.token))
+			f.fixEpoch(shimNow)
 			res := f.run(argv...)
 			f.expectRefused(res, "refused")
 			f.expectNoHelperCall()
 			f.expectOneRecord("refused", "fixowner/fixrepo")
+			if strings.Contains(res.stdout+res.stderr, f.token) {
+				t.Errorf("a refusal printed the stored token")
+			}
+			line := shimLinesWith(res.stderr, "gh shim: refused:")[0]
+			// An auth refusal may follow an HTTP 401, so it names the file and how
+			// to remove it. The other subcommands say none of it.
+			for _, part := range []string{"rm -f -- '" + f.storedPath(shimOwnRepo) + "'", "live token", "do not open or print"} {
+				if got, want := strings.Contains(line, part), argv[0] == "auth"; got != want {
+					t.Errorf("the refusal line holds %q = %v, want %v: %q", part, got, want, line)
+				}
+			}
 		})
 	}
 	t.Run("gh api user is not refused, the control", func(t *testing.T) {
@@ -255,6 +268,7 @@ func TestShim_R13_EnvironmentSetForTheRealGH(t *testing.T) {
 			}
 		}
 		// Control: without that unset, both reach the fake helper.
+		f.dropStored()
 		f.shim = f.editedCopy("no-bash-unset", [2]string{"unset BASHOPTS BASH_XTRACEFD GITHUB_TOKEN", "unset GITHUB_TOKEN"})
 		if res := f.run("api", "user"); res.exit != 0 {
 			t.Fatalf("control copy exit %d, stderr=%q", res.exit, res.stderr)
@@ -281,45 +295,5 @@ func TestShim_R15_ArgvForwardedAndExitStatusPassedThrough(t *testing.T) {
 				t.Errorf("gh argv = %q, want %q", got, argv)
 			}
 		})
-	}
-}
-
-// R-16: each call mints its own token, and none is stored.
-func TestShim_R16_EachCallMintsAndNothingIsStored(t *testing.T) {
-	f := newShimFixture(t)
-	seq := filepath.Join(f.fx, "seq")
-	f.setHelper("n=0\n[ -f '" + seq + "' ] && read n < '" + seq + "'\nn=$((n+1))\necho $n > '" + seq + "'\nprintf '%s\\n' " + f.token + "-$n")
-	t1, t2 := f.token+"-1", f.token+"-2"
-
-	if res := f.run("api", "user"); res.exit != 0 {
-		t.Fatalf("first call: exit %d, stderr=%q", res.exit, res.stderr)
-	}
-	first := f.ghEnv()["GH_TOKEN"]
-	if res := f.run("api", "user"); res.exit != 0 {
-		t.Fatalf("second call: exit %d, stderr=%q", res.exit, res.stderr)
-	}
-	second := f.ghEnv()["GH_TOKEN"]
-
-	if len(f.helperCalls()) != 2 {
-		t.Errorf("the helper should run once per call, calls: %q", f.helperCalls())
-	}
-	if first != t1 || second != t2 || first == second {
-		t.Errorf("the two calls should hand over two different tokens, got %q and %q", first, second)
-	}
-	// The scan, with its control: it finds a token planted under TMPDIR.
-	planted := filepath.Join(f.tmp, "planted")
-	if err := os.WriteFile(planted, []byte(t1), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if hits := shimScanTree(t, f.root, t1); len(hits) != 1 || hits[0] != planted {
-		t.Fatalf("the scan control should find exactly the planted file, found %q", hits)
-	}
-	if err := os.Remove(planted); err != nil {
-		t.Fatal(err)
-	}
-	for _, tok := range []string{t1, t2} {
-		if hits := shimScanTree(t, f.root, tok); len(hits) != 0 {
-			t.Errorf("a minted token must not be stored, found it in %q", hits)
-		}
 	}
 }

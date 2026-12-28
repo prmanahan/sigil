@@ -22,8 +22,9 @@ unset GODEBUG
 #      origin resolves to a repository other than the expected one, and the
 #      working directory is inside the given clone;
 #   2. byte comparison of the deployed shim with the tracked one;
-#   3. the pin canary: one shim call from here lists exactly the expected
-#      repository, corroborated by today's record;
+#   3. the pin canary: the expected repository's stored token is deleted, so that
+#      the shim has to mint, then one shim call from here lists exactly the
+#      expected repository, corroborated by today's record;
 #   4. the login check: the shim's token does not print `User` as the login type.
 #
 # This file is a control on a trust boundary and fails closed: a check that
@@ -35,7 +36,7 @@ unset GODEBUG
 #   mismatch reports a count and a reason, never the text.
 # - The canary call's stderr passes through whole (the shim's `gh shim:` lines,
 #   the helper's own text). The login call's stderr is dropped except the lines
-#   beginning `gh shim:`, the shim's own record and volume-warning lines: a token
+#   beginning `gh shim:`, the shim's own record, store and volume-warning lines: a token
 #   that cannot see /user is the expected case and gh says so loudly.
 # - The tracked reference is HEAD's committed blob for `gh` beside this script, read
 #   from the object database and never from the working tree: git's own view of the
@@ -240,6 +241,11 @@ case $_sck_start in
   [0123456789][0123456789][0123456789][0123456789]-[0123456789][0123456789]-[0123456789][0123456789]T[0123456789][0123456789]:[0123456789][0123456789]:[0123456789][0123456789]Z) ;;
   *) fail pin-canary 'the clock did not print a UTC time' ;;
 esac
+# Delete the expected repository's stored token (R-16), so the call below mints: a
+# token stored earlier would let a sigil binary that cannot mint pass. The start
+# was read first, so a mint another session makes in between still counts.
+command rm -f -- "$HOME/.cache/sigil/gh-shim/${_sck_expected%%/*}+${_sck_expected#*/}" 2>/dev/null ||
+  fail pin-canary 'the stored token for the expected repository could not be deleted'
 _sck_out=$("$_sck_gh" api installation/repositories --jq '.repositories[].full_name' </dev/null; command printf '\nrc=%s' "$?")
 case $_sck_out in
   "$_sck_expected$_sck_nl${_sck_nl}rc=0") ;;

@@ -6,7 +6,7 @@ frame_relevant: true
 # Intake: Narrowed GitHub token for lead sessions' `gh` work
 
 **Date:** 2026-11-09
-**Status:** locked; re-locked 2026-12-15 (amended: login removal part of done; S7 once, re-runs as `MC-1`)
+**Status:** locked; re-locked 2026-12-15 (amended: login removal part of done; S7 once, re-runs as `MC-1`); re-locked 2026-12-28 (amended: S9 and the not-to-build list, for one stored token per repository), "yes", with the Frame, whose Status line holds the question and what the answer is not a go for
 **Consumer:** agents. Lead agent sessions on the maintainer's Mac.
 **Kind:** other: a CLI subcommand on one Mac, plus the wiring that makes a session's `gh` use its output.
 
@@ -80,7 +80,7 @@ S7 (live, by seeded states). In a lead session the wiring was applied to, where 
 
 S8 (gate). After the change: `sigil get` behaves as before and returns no narrowed token; a narrowed token is never served in place of another grant; `sigil token --rate-limit-only` behaviour and its tests are unchanged, including its refusal of a private repository; `sigil token <owner>` still returns the full grant and still refuses a non-terminal stdout; the App private key never touches disk; cache files stay mode 0600 and hold only a token and an expiry.
 
-S9 (gate for sigil, live for the wiring). The narrowed token is not written to any file or to `gh`'s credential store, by sigil or by the wiring, and is not printed by the wiring. It is not cached.
+S9 (gate for sigil, live for the wiring). sigil writes the narrowed token to no file and does not cache it. The wiring keeps it in one file per repository, readable by the maintainer's account only, and reuses it for part of its hour. It writes it nowhere else, `gh`'s credential store included, except a temporary file beside that one, which it renames onto it and which a killed call can leave behind. It does not print it. By his ruling of 2026-12-28, verbatim "1", to the lead's question "Shall I go with option 1 and change the design and the script so `gh` keeps each repo's token in a private file and reuses it for part of its hour?" [inherited from the lead: as put and as given]. The criterion it replaces, no file and no cache at all, is the Frame's `FD-8`, Rejected.
 
 ## Hard constraints
 
@@ -125,11 +125,11 @@ From the security read. Deployment: one maintainer's Mac, single user, agent ses
 
 Assets: the maintainer's personal token, reachable until his `gh` login's removal (Read-back, question B), and his SSH key, which stays reachable (high); the App key and service-account token (high); the narrowed landing token (high where the repository's workflows hold secrets, otherwise medium; one hour); the default branch and workflow files of target repositories (high).
 
-Not to build: certificate pinning, caller identity, a cache for narrowed tokens, a caller-chosen permissions flag, a wrapper that locks the keyring. Per-session repository pinning was on this list until 2026-11-11, when the maintainer's ruling to pin the landing token to the session's own repository (Read-back) removed it: his goal is landing "from the repo they are running in", "with least privledge where possible".
+Not to build: certificate pinning, caller identity, a cache for narrowed tokens beyond S9's one file per repository, a caller-chosen permissions flag, a wrapper that locks the keyring. Per-session repository pinning was on this list until 2026-11-11, when the maintainer's ruling to pin the landing token to the session's own repository (Read-back) removed it: his goal is landing "from the repo they are running in", "with least privledge where possible".
 
 Known gap for the Frame to rate and the maintainer to sign: a lead session started without the wiring runs on his login, as sessions do today, and nothing reports it. That holds until his `gh` login's removal (Read-back, question B); after it, such a session's `gh` has no login of his to run on.
 
-Items for the Frame: whether the wiring reaches every lead launch automatically or only one launch path, which sets the size of that gap, and whether it reaches dispatched agents; which repositories run S4 and S5, including one whose protection permits the landing; the residual routes to a wider credential for ACTOR-1, so the narrowing's marginal gain is stated from that list; `gh`'s credential precedence and how S7 fails closed; how the token reaches `gh`, how it is refreshed and the resulting mint rate, under S9's no-cache and no-file limits; how a session's token is held to the session's repository (asked until 2026-11-11 as how a session working on several repositories gets the right token; the pinning ruling replaced that question); the permission set and GitHub's exact expected response by trial, the check staying exact-match; which secrets target repositories' workflows can reach; whether the App or an admin-equivalent actor sits on a bypass list on protected repositories; an agent permission rule for the new mint written narrowly enough not to admit the full-grant form.
+Items for the Frame: whether the wiring reaches every lead launch automatically or only one launch path, which sets the size of that gap, and whether it reaches dispatched agents; which repositories run S4 and S5, including one whose protection permits the landing; the residual routes to a wider credential for ACTOR-1, so the narrowing's marginal gain is stated from that list; `gh`'s credential precedence and how S7 fails closed; how the token reaches `gh`, how it is refreshed and the resulting mint rate, under S9's limits; how a session's token is held to the session's repository (asked until 2026-11-11 as how a session working on several repositories gets the right token; the pinning ruling replaced that question); the permission set and GitHub's exact expected response by trial, the check staying exact-match; which secrets target repositories' workflows can reach; whether the App or an admin-equivalent actor sits on a bypass list on protected repositories; an agent permission rule for the new mint written narrowly enough not to admit the full-grant form.
 
 ## Consultations
 

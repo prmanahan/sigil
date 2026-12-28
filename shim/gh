@@ -2,15 +2,16 @@
 set +x +v +a
 # Bash imports exported functions, and one named command would replace every
 # `command` prefix below; this removes it. dash imports none. This is not full
-# protection: before the token capture the main shell runs unprefixed `[` tests
+# protection: before the load the main shell runs unprefixed `[` tests
 # and one `read`, and a function with either name can define a new `command` or
 # turn tracing back on. One named sigil-helper runs at the capture itself. That
 # is an accepted risk (RISK-E in the Frame).
 unset -f command
 
 # The gh shim for agent sessions. It resolves the session's repository from the
-# harness process, mints a narrowed token for that repository only, and starts
-# the real gh with the token in that one child's environment.
+# harness process, takes a narrowed token for that repository only (the stored
+# one, or a new mint) and starts the real gh with it in that one child's
+# environment.
 #
 # This file is a control on a trust boundary and fails closed: every step that
 # cannot be evaluated stops the call. Constraints the code does not show:
@@ -22,9 +23,10 @@ unset -f command
 #   on this one to keep the service-account token out of a trace. The tests in
 #   shim_*_test.go pin this, and so does the lexical check there.
 # - The token lives in one variable that is not GH_TOKEN. GH_TOKEN takes it in
-#   the final exec assignment only. It is never an argument, never printed and
-#   never written to a file. Do not call env here: it would put the token on
-#   env's argv.
+#   the final exec assignment only. It is never an argument to a program and
+#   never printed. The one file it is written to is the repository's stored-token
+#   file, by way of a temporary file renamed onto it (R-16). Do not call env
+#   here: it would put the token on env's argv.
 # - Both git reads run in a subshell with every GIT_ variable unset, so an
 #   injected value cannot re-point the repository.
 # - POSIX sh only, and no locale assignments: gh must get the caller's
@@ -38,7 +40,7 @@ unset -f command
 # helper would get the shim's value. A variable added to the script is added to
 # this line, with the prefix;
 # TestShim_InternalNamesAreNotExportedToGH fails when one is missing.
-unset _sgs_nl _sgs_tab _sgs_cr _sgs_class _sgs_cwd _sgs_cwd_lines _sgs_cwd_out _sgs_daily_limit _sgs_dir _sgs_file _sgs_gv _sgs_mint_ended _sgs_mint_rc _sgs_mint_seconds _sgs_mint_started _sgs_name _sgs_names _sgs_now _sgs_origin _sgs_owner _sgs_reads_per_mint_tenths _sgs_real _sgs_record_ok _sgs_repo _sgs_rest _sgs_same _sgs_top _sgs_url _sgs_vol_day _sgs_vol_dir _sgs_vol_marker _sgs_vol_n _sgs_vol_now _sgs_godebug _sgs_godebug_set _sgs_api_url _sgs_api_url_set _sgs_day
+unset _sgs_nl _sgs_tab _sgs_cr _sgs_class _sgs_cwd _sgs_cwd_lines _sgs_cwd_out _sgs_daily_limit _sgs_dir _sgs_file _sgs_gv _sgs_mint_ended _sgs_mint_rc _sgs_mint_seconds _sgs_mint_started _sgs_name _sgs_names _sgs_now _sgs_origin _sgs_owner _sgs_reads_per_mint_tenths _sgs_real _sgs_record_ok _sgs_repo _sgs_rest _sgs_same _sgs_top _sgs_url _sgs_vol_day _sgs_vol_dir _sgs_vol_marker _sgs_vol_n _sgs_vol_now _sgs_godebug _sgs_godebug_set _sgs_api_url _sgs_api_url_set _sgs_day _sgs_cache_dir _sgs_cache_file _sgs_cache_ok _sgs_loaded _sgs_tmp
 
 _sgs_nl='
 '
@@ -62,9 +64,9 @@ fail() {
 }
 
 # not_regular PATH succeeds when PATH is a symlink, or exists as anything but a
-# regular file. Opening a FIFO for writing blocks until a reader arrives, which
-# would hang the call that is about to start gh, and a symlink to /dev/null makes
-# a write look like a record while keeping nothing. -h is tested first because -f
+# regular file. Opening a FIFO blocks until the other end arrives, which would
+# hang the call that is about to start gh, and a symlink to /dev/null makes a
+# write look like a record while keeping nothing. -h is tested first because -f
 # follows links. The check and the open are separate, so a path swapped between
 # them is not covered; the directory is 0700 and the same user's own.
 not_regular() { command [ -h "$1" ] || { command [ -e "$1" ] && command [ ! -f "$1" ]; }; }
@@ -88,11 +90,13 @@ record() {
     _sgs_file=$_sgs_dir/$_sgs_day.log
     command mkdir -p "$_sgs_dir" || exit 1
     command chmod 700 "$_sgs_dir" || exit 1
-    if command [ "$1" = minted ]; then _sgs_class=narrowed; else _sgs_class=none; fi
+    case $1 in minted|reused) _sgs_class=narrowed ;; *) _sgs_class=none ;; esac
     if not_regular "$_sgs_file"; then exit 1; fi
     command printf '%s\t%s\t%s\t%s\t%s\n' "$_sgs_now" "$2" "$_sgs_class" "$1" "$3" >> "$_sgs_file" || exit 1
     command chmod 600 "$_sgs_file" || exit 1
-  ) 2>/dev/null
+    # >/dev/null looks redundant and is not: see the store in step 5. A record
+    # line flushed that way would land in gh's output.
+  ) >/dev/null 2>/dev/null
 }
 
 # An unwritable record is operations data, not a gate: say so once and go on.
@@ -223,45 +227,115 @@ esac
 valid_half "$_sgs_owner" && valid_half "$_sgs_name" || fail_recorded no-repo no-repo 'origin owner or repo name is not valid'
 _sgs_repo=$_sgs_owner/$_sgs_name
 
-# Step 4: subcommands that would reach the login or persist code.
+# The repository's stored-token file (R-16). valid_half allows no + in either
+# half, so no two repositories share a name.
+_sgs_cache_dir=$HOME/.cache/sigil/gh-shim
+_sgs_cache_file=$_sgs_cache_dir/$_sgs_owner+$_sgs_name
+
+# Step 4: subcommands that would reach the login or persist code. An auth call
+# may be a session's answer to an HTTP 401, so that refusal names the stored file.
 case ${1-} in
-  auth|extension|extensions|ext) fail_recorded refused refused 'this gh subcommand is not available through the shim' ;;
+  auth) fail_recorded refused refused "this gh subcommand is not available through the shim; this repository's stored-token file holds a live token, so do not open or print it; after an HTTP 401 from GitHub, remove it with: rm -f -- '$_sgs_cache_file'" ;;
+  extension|extensions|ext) fail_recorded refused refused 'this gh subcommand is not available through the shim' ;;
 esac
 
-# Step 5: the mint. The helper's stderr passes through. The unset keeps a
-# variable of this name that arrived exported from reaching the children
-# started before the exec.
-unset _sgs_tok
-_sgs_mint_started=$(date +%s)
-# The clock's output goes into shell arithmetic, where a value such as x[$(cmd)]
-# runs cmd, so only whole seconds are accepted. A leading zero is refused too
-# (the 0?* arms here and in the volume count): the shell reads 08 as an invalid
-# octal number and aborts the arithmetic with no class line. The starting reading is checked
-# before the helper runs, so a bad clock refuses before a token is minted and
-# dropped; the record then carries no mint_seconds, as for any call with no mint.
+# Step 5: the token, the stored one or a new mint. The umask and the subshell
+# keep a new ~/.cache/sigil at 0700, as sigil keeps it.
+_sgs_cache_ok=0
+if ( command umask 077; command mkdir -p "$_sgs_cache_dir" && command chmod 700 "$_sgs_cache_dir" ) 2>/dev/null; then
+  _sgs_cache_ok=1
+fi
+# The clock is read once, before the load: it ages the stored token and is the
+# time a new one is stored with, which is so never later than its mint. Its
+# output goes into arithmetic, where a value such as x[$(cmd)] runs cmd, so only
+# whole seconds are accepted. A leading zero is refused too (the 0?* arms here
+# and in the volume count): the shell reads 08 as an invalid octal number and
+# aborts with no class line. A bad clock refuses before a token is loaded or
+# minted; the record then carries no mint_seconds, as for any call with no mint.
+_sgs_mint_started=$(command date +%s)
 case $_sgs_mint_started in
   ''|0?*|*[!0123456789]*) fail_recorded mint-failed mint-failed 'the clock did not print whole seconds' ;;
 esac
-_sgs_mint_rc=0
-_sgs_tok=$(sigil-helper token --landing "$_sgs_repo" </dev/null) || _sgs_mint_rc=$?
-_sgs_mint_ended=$(command date +%s)
-case $_sgs_mint_ended in
-  ''|0?*|*[!0123456789]*) fail_recorded mint-failed mint-failed 'the clock did not print whole seconds' ;;
-esac
-_sgs_mint_seconds=$((_sgs_mint_ended - _sgs_mint_started))
-if command [ "$_sgs_mint_rc" -ne 0 ]; then
-  fail_recorded mint-failed mint-failed 'sigil-helper token --landing failed' "$_sgs_mint_seconds"
+
+# The load. The unset keeps a variable of this name that arrived exported from
+# reaching the children started before the exec. awk succeeds only on a file that
+# holds one line of three fields: a time less than 3000 seconds old and not
+# ahead of the clock, this repository in this letter case, and a token. Anything
+# else mints, and says nothing about the file. It does not show that the shim
+# wrote the file (RISK-G).
+unset _sgs_tok
+_sgs_loaded=0
+if command [ "$_sgs_cache_ok" -eq 1 ] && ! not_regular "$_sgs_cache_file"; then
+  if _sgs_tok=$(command awk -v now="$_sgs_mint_started" -v repo="$_sgs_repo" '
+    NR == 1 { line = $0 }
+    END {
+      if (NR != 1 || split(line, f, "\t") != 3) exit 1
+      if (f[1] !~ /^[123456789][0123456789]*$/) exit 1
+      if (f[1] + 0 > now + 0 || now - f[1] >= 3000) exit 1
+      if (f[2] "" != repo "") exit 1
+      if (f[3] == "" || f[3] ~ /[ \r]/) exit 1
+      print f[3]
+    }' "$_sgs_cache_file" 2>/dev/null); then _sgs_loaded=1; fi
 fi
+
+# The mint, only when the load gave nothing. The helper's stderr passes through.
+_sgs_mint_seconds=
+if command [ "$_sgs_loaded" -eq 0 ]; then
+  _sgs_mint_rc=0
+  _sgs_tok=$(sigil-helper token --landing "$_sgs_repo" </dev/null) || _sgs_mint_rc=$?
+  _sgs_mint_ended=$(command date +%s)
+  case $_sgs_mint_ended in
+    ''|0?*|*[!0123456789]*) fail_recorded mint-failed mint-failed 'the clock did not print whole seconds' ;;
+  esac
+  _sgs_mint_seconds=$((_sgs_mint_ended - _sgs_mint_started))
+  if command [ "$_sgs_mint_rc" -ne 0 ]; then
+    fail_recorded mint-failed mint-failed 'sigil-helper token --landing failed' "$_sgs_mint_seconds"
+  fi
+fi
+
+# One check for both sources, before anything stores or uses the token. A loaded
+# token passed awk's checks already; this stops an awk that succeeds and prints
+# nothing from handing gh an empty GH_TOKEN.
 case $_sgs_tok in
-  ''|*" "*|*"$_sgs_tab"*|*"$_sgs_cr"*|*"$_sgs_nl"*) fail_recorded mint-failed mint-failed 'sigil-helper did not print exactly one token line' "$_sgs_mint_seconds" ;;
+  ''|*" "*|*"$_sgs_tab"*|*"$_sgs_cr"*|*"$_sgs_nl"*) fail_recorded mint-failed mint-failed 'the token is not exactly one non-empty line' "$_sgs_mint_seconds" ;;
 esac
+
+if command [ "$_sgs_loaded" -eq 0 ]; then
+  # The store: a temporary file renamed onto the stored-token file. Its name has
+  # no +, so it is no repository's file, and noclobber refuses one already there.
+  # The path is checked before the rename, because mv onto a directory moves the
+  # file inside it. A failure costs only the reuse: the call goes on with the
+  # token it has.
+  # >/dev/null looks redundant, since nothing here writes to stdout, and is not:
+  # bash 3.2 (macOS /bin/sh) keeps the line of a printf whose redirected write
+  # failed in its buffer and flushes it to stdout when the subshell exits, which
+  # would print the token.
+  _sgs_tmp=$_sgs_cache_dir/.tmp.$$
+  if command [ "$_sgs_cache_ok" -eq 1 ] && (
+    set -C
+    command umask 077
+    command printf '%s\t%s\t%s\n' "$_sgs_mint_started" "$_sgs_repo" "$_sgs_tok" > "$_sgs_tmp" &&
+    command chmod 600 "$_sgs_tmp" &&
+    ! not_regular "$_sgs_cache_file" &&
+    command mv -f "$_sgs_tmp" "$_sgs_cache_file"
+  ) >/dev/null 2>/dev/null; then
+    :
+  else
+    command rm -f "$_sgs_tmp" 2>/dev/null
+    command printf 'gh shim: store: the token could not be stored for reuse; this call goes on with it\n' >&2
+  fi
+fi
 
 # Step 6: the record.
-record_or_warn minted "$_sgs_repo" "$_sgs_mint_seconds"
+if command [ "$_sgs_loaded" -eq 1 ]; then
+  record_or_warn reused "$_sgs_repo" ''
+else
+  record_or_warn minted "$_sgs_repo" "$_sgs_mint_seconds"
+fi
 
-# Step 7: the volume check (R-23, R-24). It is skipped when the record could not
-# be written (R-22), since today's file is then not a count of anything. Every
-# failure here is operations data: say so on one line and go on.
+# Step 7: the volume check (R-23, R-24), after a mint only. It is skipped when the
+# record could not be written (R-22), since today's file is then not a count of
+# anything. Every failure here is operations data: say so on one line and go on.
 #
 # Fires when (N + 52) x reads-per-mint >= 70% of the daily limit, where 52
 # stands in for `sigil get`'s mints, which the record does not count. Integer
@@ -271,7 +345,7 @@ record_or_warn minted "$_sgs_repo" "$_sgs_mint_seconds"
 _sgs_reads_per_mint_tenths=30
 _sgs_daily_limit=1000
 
-if command [ "$_sgs_record_ok" -eq 1 ]; then
+if command [ "$_sgs_record_ok" -eq 1 ] && command [ "$_sgs_loaded" -eq 0 ]; then
   _sgs_vol_day=$_sgs_day
   _sgs_vol_dir=$HOME/.local/state/sigil/gh-shim
   _sgs_vol_n=

@@ -23,6 +23,9 @@ const (
 	shimCaptureLine = shimTokenVar + `=$(sigil-helper token --landing "$_sgs_repo" </dev/null) || _sgs_mint_rc=$?` + "\n"
 	shimUnsetLine   = "unset BASHOPTS BASH_XTRACEFD GITHUB_TOKEN GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GODEBUG SIGIL_GITHUB_API_URL\n"
 	shimFirstStmt   = "set +x +v +a\n"
+	// The store's one command, and the temporary file it writes to.
+	shimStorePrintf = `command printf '%s\t%s\t%s\n' "$_sgs_mint_started" "$_sgs_repo" "$` + shimTokenVar + `"`
+	shimStoreTarget = ` > "$_sgs_tmp"`
 	// shimUnsetFCommand is the first command once the guard is removed; the
 	// "moved to second" seed puts the guard directly after it, so it is second.
 	shimUnsetFCommand = "unset -f command\n"
@@ -256,9 +259,41 @@ var (
 	// else, assigned to the tracked variable.
 	shCaptureRe   = regexp.MustCompile(`^` + shimTokenVar + `=\$\(sigil-helper(?: +(?:[A-Za-z0-9_.-]+|"\$[A-Za-z_][A-Za-z0-9_]*"|</dev/null))*\)$`)
 	shXVClusterRe = regexp.MustCompile(`^-[A-Za-z]*[xv]`)
+	// The load, in its one shape: `command awk`, -v options naming the shim's
+	// own variables, one single-quoted program, the stored-token file as the
+	// only input, and stderr dropped.
+	shLoadRe = regexp.MustCompile(`^` + shimTokenVar + `=\$\(command awk(?: +-v +[A-Za-z_][A-Za-z0-9_]*="\$_sgs_[A-Za-z0-9_]+")+` +
+		` +'[^']*' +"\$_sgs_cache_file" +2>/dev/null\)$`)
 )
 
 var shReserved = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "fi": true, "do": true, "done": true, "while": true, "until": true, "!": true, "{": true, "}": true, "time": true}
+
+// shimIsLoad reports whether w is the load that reads R-16's stored-token file.
+// The token's name occurs once, as the assignment's target: the load never takes
+// the token in.
+func shimIsLoad(w string) bool {
+	return shLoadRe.MatchString(w) && strings.Count(w, shimTokenVar) == 1
+}
+
+// shimIsStore reports whether a simple command is the store: `command printf`
+// with the tracked variable's expansion as one whole argument, its output
+// redirected to R-16's temporary file and nowhere else.
+func shimIsStore(words []string) bool {
+	n := len(words)
+	if n < 5 || words[0] != "command" || words[1] != "printf" || words[n-2] != ">" || words[n-1] != `"$_sgs_tmp"` {
+		return false
+	}
+	values := 0
+	for _, w := range words[2 : n-2] {
+		if strings.ContainsAny(w, "<>") && !strings.HasPrefix(w, "'") {
+			return false
+		}
+		if w == `"$`+shimTokenVar+`"` {
+			values++
+		}
+	}
+	return values == 1
+}
 
 // shimStaticCheck returns the violations found in the shim's text; none means
 // it passes.
@@ -276,7 +311,7 @@ func shimStaticCheck(text string) []string {
 	if len(cmds) == 0 || strings.Join(cmds[0], " ") != "set +x +v +a" {
 		v = append(v, "first statement is not exactly `set +x +v +a`")
 	}
-	var captures, cases, handoffs int
+	var loads, captures, cases, stores, handoffs int
 	for _, raw := range cmds {
 		words := raw
 		for len(words) > 0 && shReserved[words[0]] {
@@ -326,12 +361,16 @@ func shimStaticCheck(text string) []string {
 					v = append(v, "the exec hand-off does not start \"$_sgs_real\"")
 				}
 			case cmdWord == "unset" && w == shimTokenVar:
+			case len(words) == 1 && shimIsLoad(w):
+				loads++
+			case shimIsStore(words) && w == `"$`+shimTokenVar+`"`:
+				stores++
 			case len(words) == 1 && shCaptureRe.MatchString(w):
 				captures++
 			case cmdWord == "case" && len(args) >= 2 && args[1] == "in" && w == args[0] && (w == "$"+shimTokenVar || w == `"$`+shimTokenVar+`"`):
 				cases++
 			default:
-				v = append(v, "tracked variable referenced outside its capture, validity case and hand-off: "+w)
+				v = append(v, "tracked variable referenced outside its load, capture, validity case, store and hand-off: "+w)
 			}
 		}
 		if cmdWord == "set" {
@@ -345,7 +384,7 @@ func shimStaticCheck(text string) []string {
 			}
 		}
 	}
-	for name, got := range map[string]int{"capture": captures, "validity case": cases, "exec hand-off": handoffs} {
+	for name, got := range map[string]int{"load": loads, "capture": captures, "validity case": cases, "store": stores, "exec hand-off": handoffs} {
 		if got != 1 {
 			v = append(v, fmt.Sprintf("structure: expected exactly one %s of the tracked variable, found %d", name, got))
 		}
@@ -402,20 +441,24 @@ func shimSeeds() []shimSeed {
 		{"a PS4 assignment", afterUnset("PS4='+ '\n"), "PS4 assignment"},
 		{"a standalone GH_TOKEN= assignment and an export before the exec", beforeHandoff("GH_TOKEN=$" + shimTokenVar + "\nexport GH_TOKEN\n"), "GH_TOKEN assigned outside"},
 		{"the tracked variable referenced in another statement", afterUnset("scratch=$" + shimTokenVar + "\n"), "tracked variable referenced"},
-		{"a print inside a validity case arm", [][2]string{{"*\"$_sgs_nl\"*) fail_recorded mint-failed mint-failed 'sigil-helper did not print exactly one token line'", "*\"$_sgs_nl\"*) printf '%s\\n' " + tok + " >&2; fail_recorded mint-failed mint-failed 'sigil-helper did not print exactly one token line'"}}, "tracked variable referenced"},
+		{"a print inside a validity case arm", [][2]string{{"*\"$_sgs_nl\"*) fail_recorded mint-failed mint-failed 'the token is not exactly one non-empty line'", "*\"$_sgs_nl\"*) printf '%s\\n' " + tok + " >&2; fail_recorded mint-failed mint-failed 'the token is not exactly one non-empty line'"}}, "tracked variable referenced"},
 		{"a reference in an || branch after the capture", [][2]string{{shimCaptureLine, strings.TrimSuffix(shimCaptureLine, "\n") + " || printf '%s\\n' " + tok + "\n"}}, "tracked variable referenced"},
 		{"a reference in the body of an if whose condition is the capture", [][2]string{{shimCaptureLine, "if " + shimTokenVar + `=$(sigil-helper token --landing "$_sgs_repo" </dev/null); then` + "\n  printf '%s\\n' " + tok + " >&2\nfi\n"}}, "tracked variable referenced"},
 		{"the helper's output captured straight into GH_TOKEN", [][2]string{{shimCaptureLine, `GH_TOKEN=$(sigil-helper token --landing "$_sgs_repo" </dev/null) || _sgs_mint_rc=$?` + "\n"}}, "GH_TOKEN assigned outside"},
+		{"the store with its redirection removed", [][2]string{{shimStorePrintf + shimStoreTarget, shimStorePrintf}}, "tracked variable referenced"},
+		{"the store redirected to another path", [][2]string{{shimStorePrintf + shimStoreTarget, shimStorePrintf + ` > "$_sgs_cache_dir/other"`}}, "tracked variable referenced"},
+		{"the store written as printf with no command", [][2]string{{shimStorePrintf, strings.TrimPrefix(shimStorePrintf, "command ")}}, "tracked variable referenced"},
+		{"a second load, from another file", afterUnset(shimTokenVar + "=$(command awk 1 \"$HOME/other\")\n"), "tracked variable referenced"},
 	}
 }
 
-// R-14: the check fails on each of the 20 seeded copies, for the reason the
+// R-14: the check fails on each of the 24 seeded copies, for the reason the
 // seed plants. A seed whose anchor is absent from the tracked script fails the
 // test, because a copy that mutated nothing would be a control that cannot fail.
 func TestShim_R14_StaticCheck_RejectsEachSeededCopy(t *testing.T) {
 	seeds := shimSeeds()
-	if len(seeds) != 20 {
-		t.Fatalf("R-14 lists 20 seeded copies, this test holds %d", len(seeds))
+	if len(seeds) != 24 {
+		t.Fatalf("R-14 lists 24 seeded copies, this test holds %d", len(seeds))
 	}
 	for _, s := range seeds {
 		t.Run(s.name, func(t *testing.T) {
@@ -426,6 +469,28 @@ func TestShim_R14_StaticCheck_RejectsEachSeededCopy(t *testing.T) {
 			}
 			if !strings.Contains(strings.Join(v, "\n"), s.want) {
 				t.Errorf("the static check failed the copy for the wrong reason, want %q in:\n  %s", s.want, strings.Join(v, "\n  "))
+			}
+		})
+	}
+	t.Run("a second load of the same shape", func(t *testing.T) {
+		second := shimTokenVar + `=$(command awk -v now="$_sgs_mint_started" '{ print }' "$_sgs_cache_file" 2>/dev/null)` + "\n"
+		text := shimEdit(t, shimTrackedText(t), [2]string{shimUnsetLine, shimUnsetLine + second})
+		if v := shimStaticCheck(text); !strings.Contains(strings.Join(v, "\n"), "exactly one load of the tracked variable, found 2") {
+			t.Errorf("expected a second-load violation, got %q", v)
+		}
+	})
+	// Each of these leaves one assignment that begins like the load.
+	input := `"$_sgs_cache_file" 2>/dev/null)`
+	for name, edit := range map[string][2]string{
+		"the token passed to awk":                      {`-v repo="$_sgs_repo"`, `-v repo="$_sgs_repo" -v old="$` + shimTokenVar + `"`},
+		"another file read, the store as redirect":     {input, `"$HOME/other" 2>"$_sgs_cache_file")`},
+		"two input files":                              {input, `"$_sgs_cache_file" "$HOME/other" 2>/dev/null)`},
+		"a command substitution nested in an argument": {`-v now="$_sgs_mint_started"`, `-v now="$(command date +%s)"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			text := shimEdit(t, shimTrackedText(t), edit)
+			if v := shimStaticCheck(text); !strings.Contains(strings.Join(v, "\n"), "exactly one load of the tracked variable, found 0") {
+				t.Errorf("expected the changed load to be refused, got %q", v)
 			}
 		})
 	}

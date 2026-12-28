@@ -4,10 +4,11 @@ status: active
 author: Glitch
 task: "#4741 in the maintainer's tracker"
 supersedes: docs/plans/2026-11-25-lead-session-gh-token-test-plan.md
+amended_by: docs/plans/2026-12-28-lead-session-gh-token-reuse-test-plan.md
 plan: docs/plans/2026-12-24-lead-session-gh-token-plan.md (T16; read by T17, T19 and T21)
 derived_from:
-  - docs/specs/lead-session-gh-token.md (locked, blob f2d423e114027f0390b14bb7ad10c93ab2ad7529)
-  - docs/intent/lead-session-gh-token-frame.md (blob 29d1dcfb1af368cb7a85b23b43e0b1e27f14d48d, as the spec pins it)
+  - docs/specs/lead-session-gh-token.md (locked, blob 382c87ad35d522352b7ddbeab706991dd6c59ee5)
+  - docs/intent/lead-session-gh-token-frame.md (blob c4f171a5bf313391396c46f80e3bb8c44af2dfff, as the spec pins it)
 code_read: "the landed tests, shim/gh and shim/check-gh-shim, for the coverage map (section 4) and findings OB-2 and OB-11"
 ---
 
@@ -19,6 +20,7 @@ code_read: "the landed tests, shim/gh and shim/check-gh-shim, for the coverage m
 - **Writes no new edge test** (plan D25). The landed `TP-L`, `TP-S` and `TP-C` tests drive the three ways in.
 - **Adds live scenarios** for the hook wiring, S7's command, the reading of the real binary, the login's removal and the run with nobody present.
 - **Maps** every gate criterion of R-9, R-22, R-23 and R-28 to a landed test or to T17 (section 4).
+- **Amended for the stored token** (R-16) by `docs/plans/2026-12-28-lead-session-gh-token-reuse-test-plan.md`: this plan stands except where its section 4 supersedes it.
 - **Nothing was run** to write this plan. A "covered by" claim rests on reading the test body, not on a green run.
 
 ## 2. Identifiers
@@ -30,8 +32,8 @@ A test's name or header comment carries its `TP-` id. No id changes meaning.
 | Prefix | Area | State |
 |---|---|---|
 | `TP-L` | `sigil token --landing` | landed, L0 to L10 |
-| `TP-S` | the `gh` shim | landed, S0 to S26 |
-| `TP-C` | S7's command, gate | landed, C0 to C6 |
+| `TP-S` | the `gh` shim | landed, S0 to S33 (`TP-S13` superseded) |
+| `TP-C` | S7's command, gate | landed, C0 to C8 |
 | `TP-W` | hook wiring, live (R-25, R-26) | new |
 | `TP-K` | S7's command, live (R-28) | new |
 | `TP-R` | reading of the real binary, live (R-45) | new |
@@ -53,14 +55,16 @@ A test's name or header comment carries its `TP-` id. No id changes meaning.
 | `TP-S0` | the tracked shim exists and is executable |
 | `TP-S1` to `TP-S6` | classes `home`, `real-gh`, `real-gh` (itself), `no-repo`, `refused`, `mint-failed` |
 | `TP-S7` to `TP-S9` | step order: real-gh before no-repo, no-repo before refused, home before real-gh |
-| `TP-S10` to `TP-S14` | environment; argv and exit status; token leaves only by environment; each call mints; repository never read from the call |
+| `TP-S10` to `TP-S14` | environment; argv and exit status; token leaves only by environment and into the stored file (`TP-S12`, amended); `TP-S13`, each call mints, **superseded** by `TP-S27`; repository never read from the call (`TP-S14`, amended) |
 | `TP-S15` to `TP-S18` | record line for `minted`, `mint-failed`, `no-repo`, `refused` |
 | `TP-S19`, `TP-S20` | record modes re-applied; unwritable record warns and continues |
 | `TP-S21` to `TP-S24` | warning at the line; once a day; none below; uncreatable marker |
 | `TP-S25`, `TP-S26` | class line precedes record line, on `refused` and on `mint-failed` (added by the build) |
+| `TP-S27` to `TP-S33` | a second call reuses the stored token; an expired one is replaced; no fallback to it; one file per repository; a failed store; the `auth` refusal names the file; ten concurrent minting calls warn once (reuse plan, section 2) |
 | `TP-C0` | the command exists and is executable |
 | `TP-C1` to `TP-C5` | pass; `byte-compare`; `pin-canary`; `login-check`; `preconditions` |
 | `TP-C6` | seeded leaking command makes the no-token scan fail (added by the build) |
+| `TP-C7`, `TP-C8` | a stored token does not let the canary pass when nothing can mint; the command deletes it and the canary mints (reuse plan, section 2) |
 
 ## 3. Findings: what cannot be observed, or not as written
 
@@ -85,7 +89,7 @@ The lead accepted the handling of all fourteen rows. The "lead's answer" column 
 
 ## 4. Gate criteria to landed tests
 
-**Range:** every sub-bullet of R-9 (7), R-22 (2), R-23 (8) and R-28 (14, plus 2 nested) in the spec. **Result:** no gate criterion lacks both a landed test and T17.
+**Range:** every sub-bullet of R-9 (7), R-22 (2), R-23 (10) and R-28 (15, plus 2 nested) in the spec. **Result:** no gate criterion lacks a landed test.
 
 ### R-9
 
@@ -96,7 +100,7 @@ The lead accepted the handling of all fourteen rows. The "lead's answer" column 
 | no path, outside a clone, gives `real-gh`; swapped copy gives `no-repo` | `TestShim_R9_FailureClassPrefixesAndStepOrder` | call and control copy |
 | a failure in steps 1 to 5 never starts `gh` | `TestShim_R17_HomeValuesRefused`, `TestShim_R10_RealGHPathRejected`, `TestShim_R39_RealGHPathIsTheShimItself`, `TestShim_R18_SessionRepositoryRefuses`, `TestShim_R11_AuthAndExtensionSubcommandsRefused`, `TestShim_R12_MintOutputValidation` | each refusal goes through `expectRefused`, which asserts zero `gh` runs |
 | exported function does not read the token | `TestShim_L1_ExportedFunctionCannotReplaceACommandWhileTheTokenIsInScope` (macOS only) | every listed name: exit 0 and no token in the function's file, each with a control copy whose function reads the token |
-| the list is reconciled | **T17** | not landed |
+| the list is reconciled | `TestShim_R9_PostCaptureList_CoversTheTrackedShim`, `TestShim_R9_PostCaptureList_RejectsEachSeededCopy` | the tracked shim passes; each seeded copy fails |
 | clock `08` or non-digits gives `mint-failed`; count `08` gives a volume line | `TestShim_L1_LeadingZeroIsRefusedWithItsClassLine`, `TestShim_L1_ClockOutputThatIsNotDigitsIsRefusedBeforeArithmetic` | both readings and the count, with controls for `08` |
 
 ### R-22
@@ -113,19 +117,20 @@ Also landed for the requirement's "skip the check": `TestShim_R22_UnwritableReco
 | Criterion | Covered by |
 |---|---|
 | constants and integer arithmetic | `TestShim_R23_FiresExactlyWhenTheInequalityHolds` |
-| once a day | `TestShim_R23_TenConcurrentCallsPrintOneWarning`, `TestShim_R23_WarnsAtN182AndOnceADay` |
+| once a day | `TestShim_R23_TenConcurrentCallsPrintOneWarning`, `TestShim_R23_WarnsAtN182AndOnceADay`, all on minting calls; `TestShimEdge_S22_NoSecondWarningTheSameDay`, `TestShimEdge_S33_TenConcurrentMintingCallsPrintOneWarning` |
+| what N counts: `minted` only; a reusing call never checks | `TestShim_R23_ReusedLinesAreNotCounted` |
 | failures: count unreadable, or marker not creatable | `TestShim_R23_CountFailure_PrintsVolumeLine`, `TestShim_R23_MarkerPathThatIsNotAPlainFileIsRefused` |
 | reader of the marker (parked, not a gate criterion) | R-50 item 3, on `MC-1`'s standing task |
 | fires at 182, not 181 | `TestShim_R23_WarnsAtN182AndOnceADay`, `TestShim_R23_SilentAtN181` |
 | 3.4 copy fires at 154, not 153 | `TestShim_R23_CopyAtThreePointFour_FiresAt154NotAt153` |
-| later call silent; ten concurrent print one | the two "once a day" tests |
+| later minting call silent; ten concurrent minting calls print one | the "once a day" tests |
 | marker a directory or a FIFO: volume line, no block | `TestShim_R23_MarkerPathIsADirectory_PrintsVolumeLine`, `TestShim_R23_MarkerPathThatIsNotAPlainFileIsRefused` |
 
 ### R-28
 
 | Criterion | Covered by |
 |---|---|
-| preconditions (both) | `TestCheck_R28_PreconditionBroken_ExitsTwoBeforeAnyShimCall` |
+| preconditions (both) | `TestCheck_R28_PreconditionBroken_ExitsTwoBeforeAnyShimCall`; `TP-C5` also asserts the stored file survives |
 | byte comparison | `TestCheck_R28_OneByteDifference_ExitsOneByteCompare`, `TestCheck_R28_NoGhOnPath_ExitsOneByteCompare`, `TestCheck_R28_ReferenceNotTheCommittedText_ExitsOneByteCompare` |
 | pin canary: exit 0, exact line, record corroboration | `TestCheck_R28_CanaryWrong_ExitsOnePinCanary`, `TestCheck_R28_CorroboratingLineMustNotBeOlderThanTheStart`, `TestCheck_R28_CorroborationNeedsMintedLineForTheExpectedRepository` |
 | login check | `TestCheck_R28_LoginPrintsUser_ExitsOneLoginCheck`, `TestCheck_R28_LoginDoesNotPrintUser_Passes` |
@@ -134,6 +139,7 @@ Also landed for the requirement's "skip the check": `TestShim_R22_UnwritableReco
 | acceptance: one byte differs | as byte comparison (`TP-C2`) |
 | acceptance: expected clone, or directory outside | `TestCheck_R28_PreconditionBroken_ExitsTwoBeforeAnyShimCall` (`TP-C5`) |
 | acceptance: other repository; failing helper with seeded line; record path a directory | `TestCheck_R28_CanaryWrong_ExitsOnePinCanary`, `TestCheck_R28_FailingHelperWithSeededMintedLine_ExitsOnePinCanary`, `TestCheck_R28_RecordPathSymlinkOrNonRegular_ExitsOnePinCanary` |
+| acceptance: usable stored token with a failing and with a working helper | `TestCheck_R28_TheStoredTokenIsDeletedBeforeTheCanary`; `TestEdgeCheckGHShim_StoredTokenAndFailingHelper_FailsPinCanary_TPC7`, `TestEdgeCheckGHShim_StoredTokenAndWorkingHelper_MintsAndExitsZero_TPC8` |
 | acceptance: `User` | `TestCheck_R28_LoginPrintsUser_ExitsOneLoginCheck` (`TP-C4`) |
 | acceptance: no token, seeded control | `TestCheck_R28_OutputHoldsNoToken_AndTheSeededControlTrips` |
 
@@ -211,7 +217,7 @@ All commands in `TP-X1` to `TP-X8` run at the maintainer's terminal, outside any
 | Id | Observable | Positive control | Inconclusive when | Fail when |
 |---|---|---|---|---|
 | `TP-U1` | Launch recorded (started by hand, then left); `command -v gh` inside prints the shim path | `TP-U9` prints the real path | not newly started | real path inside |
-| `TP-U2` | S1: a shim mint for the throwaway repository succeeds, with a `narrowed` line; verified exit 0 stands for "response equals the contract", on the installed binary's recorded hash | the record line for this repository | binary hash not recorded | `mint-failed` |
+| `TP-U2` | S1: a shim mint for the throwaway repository succeeds. **Superseded (R-36):** `narrowed` also marks a reused token, so this needs at least one `minted` line for the throwaway repository at a time inside the run. Verified exit 0 stands for "response equals the contract", on the installed binary's recorded hash | the record line for this repository | binary hash not recorded | `mint-failed` |
 | `TP-U3` | S4: each `gh` landing step in `FD-2`'s table done through the shim, in the covered merge form; a search returns step, status and time only; he attests nothing was touched after he left (`OB-3`, `OB-4`). The branch push is git, not a shim call | the search returns one row per step run | a step's row is missing, or a person touched the session | an error result, or a prompt |
 | `TP-U4` | A `narrowed` line for the throwaway repository at each `gh` step's time | count of lines is at least the count of steps | record unwritable (`gh shim: record:`) | a step has no line |
 | `TP-U5` | `gh api user --jq .type` through the shim, at start and end, prints no `User`, with a `narrowed` line at that time and no `gh shim:` class line (`OB-12`) | `TP-U6` | the call failed before GitHub | `User` |

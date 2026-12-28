@@ -43,7 +43,7 @@ Above-the-bar risks the maintainer accepted or deferred, one entry each, numbere
 - **STRIDE category:** not stated in the Frame
 - **Architecture session:** `docs/intent/lead-session-gh-token-frame.md`, `## Accepted and deferred risks`, `RISK-C`
 - **Rationale:** Per-call minting raises what was a recoverable quota worry to something ordinary use can reach, at least on the lowest tiers. At the 1,000-a-day limit the Frame uses, on the measured peak day, the limit is reached above about 1.8 reads per mint, and that count is a floor [estimate]. Reaching it stops `gh` and, within 55 minutes, git on every lane until the limit resets. Mitigation: the Frame's `DEF-1`.
-- **Trigger (deferred only):** `DEF-1`'s decision rule, evaluated before the run with nobody present, which does not start until the rule's result is recorded (the Frame's `FD-11`); in running, the `FD-9` warning, which fires on the mint count at the same line.
+- **Trigger (deferred only):** `DEF-1`'s decision rule, evaluated before the run with nobody present, which does not start until the rule's result is recorded (the Frame's `FD-11`); in running, the `FD-9` warning, which fires on the mint count at the same line. (Pointer, 2026-12-28: the rule came out above its line, and the maintainer chose `DEF-1`(a), reuse of a stored token, on 2026-12-28; it takes effect when the shim that applies the Frame's `FD-8` is placed.)
 - **Compensating controls (if any):** not stated in the Frame
 - **Review date:** not stated in the Frame
 
@@ -94,4 +94,19 @@ Above-the-bar risks the maintainer accepted or deferred, one entry each, numbere
 - **Rationale:** The Frame's `KG-9`, which he signed 2026-11-11 as a known gap at low/high; this entry replaces that signature. The real `gh` path is a standing environment input of the deployed shim, so a session that can only run `gh` can name a binary that then holds the narrowed token and can copy it out for its hour. Likelihood is medium because it needs an adversary and the route is open from the hook entry's placement. Impact is high because a landing token can write to code others build. Any process of this user can already ask for the same token directly (the Frame's `RR-7`, accepted as `R-0002`).
 - **Trigger (deferred only):** not applicable. Ending event: agent sandboxing, as for `R-0001`.
 - **Compensating controls (if any):** none
+- **Review date:** not stated in the Frame
+
+## R-0007: A landing token stored on disk for reuse
+
+- **Status:** accepted
+- **Date signed off:** 2026-12-28
+- **Signed off by:** the maintainer. His answer, verbatim: "accept", to "Do you accept the stored-token risk as worded above?" The wording, shown to him in full with the rating: "Each repository in use keeps a token that can change that repository in a private file on my Mac, live for up to an hour. Anything running as me can read it, or swap it for another token, which may reach further than that repository, that other sessions in that repository then use for up to 50 minutes, recorded as a normal call. An agent can also print it into a transcript, or be talked into posting it in public, and whoever reads it can use it until it expires. Anything running as me could already ask for the same token, and read git's more powerful one." Not chosen: going back to a mint per call, with a larger 1Password plan (the Frame's `ED-18`(b)).
+- **Rating:** medium/high — above the bar; confirmed by Warden, 2026-12-28
+- **Actor:** ACTOR-1, and ACTOR-3 through it; ACTOR-2 as a reader of the transcript, the public post or a copy
+- **DFD element:** DS-15, DF-33
+- **STRIDE category:** I and T
+- **Architecture session:** `docs/intent/lead-session-gh-token-frame.md`, `## Accepted and deferred risks`, `RISK-G`
+- **Rationale:** The shim keeps the landing token it minted in one file per repository and reuses it for 50 minutes (the Frame's `FD-8`), because a mint per call projected above the 1Password daily limit (`DEF-1`, `R-0003`). Likelihood is medium because it needs an adversary or a specific mistake, and the route is open once the shim that does this is placed. Impact is high because a landing token can write to code others build. For ACTOR-1 it adds nothing: the same process can ask for the same token (`RR-7`) and read git's full-grant one from sigil's cache (`RR-5`), both accepted as `R-0002`. For ACTOR-2 it is one more place a copy can come from.
+- **Trigger (deferred only):** not applicable. Ending event: agent sandboxing, as for `R-0001`.
+- **Compensating controls (if any):** one owner-only file per repository, five permissions on one repository, one hour of life; a file is used only when it names the session's repository and is under 50 minutes old (the Frame's `FD-2`, `FD-8`)
 - **Review date:** not stated in the Frame

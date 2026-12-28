@@ -361,7 +361,8 @@ func TestShim_GitEnvironment_FailingAwkRefusesAsNoRepo(t *testing.T) {
 		anchor    [2]string
 	}{
 		{"a non-zero status after the sentinel", "printf '%s\\n' --end--\nexit 1\n", [2]string{"print \"--end--\" }') || exit 1", "print \"--end--\" }')"}},
-		{"no sentinel, status zero", "exit 0\n", [2]string{"      *) exit 1 ;;\n    esac", "      *) names= ;;\n    esac"}},
+		// Only the name read misbehaves: the stored token's load is awk too.
+		{"no sentinel, status zero", "case \"$*\" in *GIT_*) exit 0 ;; esac\nexec '" + shimMustLook(t, "awk") + "' \"$@\"\n", [2]string{"      *) exit 1 ;;\n    esac", "      *) names= ;;\n    esac"}},
 	}
 	for _, c := range cases {
 		setup := func(t *testing.T) *shimFixture {
