@@ -128,7 +128,11 @@ func TestShim_R23_WarnsAtN182AndOnceADay(t *testing.T) {
 	}
 	f.expectWarning(res, 182, "3.0")
 	before, _ := os.ReadFile(f.markerPath())
+	f.dropStored() // only a minting call reaches the check
 	next := f.run("api", "user")
+	if n := len(f.helperCalls()); n != 2 {
+		t.Fatalf("the later call should mint, helper ran %d times", n)
+	}
 	if strings.Contains(next.stderr, "gh shim: volume") {
 		t.Errorf("a later call that day prints nothing, got %q", next.stderr)
 	}
@@ -136,6 +140,27 @@ func TestShim_R23_WarnsAtN182AndOnceADay(t *testing.T) {
 	if string(before) != string(after) {
 		t.Errorf("the marker must not be rewritten: %q then %q", before, after)
 	}
+}
+
+// R-23, what N counts: 181 minted and 400 reused lines. A reusing call prints no
+// volume line, and the next minting call counts 182.
+func TestShim_R23_ReusedLinesAreNotCounted(t *testing.T) {
+	f := newShimFixture(t)
+	f.seedMinted(181)
+	p := filepath.Join(f.recordDir(), shimToday()+".log")
+	line := time.Now().UTC().Format("2006-01-02T15:04:05Z") + "\tfixowner/fixrepo\tnarrowed\treused\t\n"
+	if err := os.WriteFile(p, []byte(mustRead(t, p)+strings.Repeat(line, 400)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.fixEpoch(shimNow)
+	f.seedStored(shimOwnRepo, shimStoredLine(shimNow-60, shimOwnRepo, "stored-ok"))
+	res := f.mustRun()
+	if len(f.helperCalls()) != 0 {
+		t.Fatalf("the first call should reuse")
+	}
+	f.expectNoVolumeOutput(res)
+	f.dropStored()
+	f.expectWarning(f.mustRun(), 182, "3.0")
 }
 
 // R-23: not at N = 181 (180 seeded, the call mints the 181st).
@@ -198,12 +223,14 @@ func TestShim_R23_FiresExactlyWhenTheInequalityHolds(t *testing.T) {
 	}
 }
 
-// R-23: ten concurrent calls past the line print one warning, and the marker
-// is one line.
+// R-23: ten concurrent minting calls past the line print one warning, and the
+// marker is one line. The helper holds each run until all ten have started, so
+// no late call finds a stored token and skips the check.
 func TestShim_R23_TenConcurrentCallsPrintOneWarning(t *testing.T) {
 	f := newShimFixture(t)
 	f.seedMinted(190)
 	const n = 10
+	f.setBarrierHelper(n, "echo "+f.token)
 	results := make([]shimResult, n)
 	errs := make([]error, n)
 	var wg sync.WaitGroup
@@ -224,6 +251,15 @@ func TestShim_R23_TenConcurrentCallsPrintOneWarning(t *testing.T) {
 		if v := shimLinesWith(results[i].stderr, shimVolPrefix); len(v) != 0 {
 			t.Errorf("call %d printed a failure line: %q", i, v)
 		}
+	}
+	minted := 0
+	for _, r := range f.records() {
+		if r.outcome == "minted" {
+			minted++
+		}
+	}
+	if minted != 190+n {
+		t.Fatalf("all ten calls should mint: %d minted lines, want %d", minted, 190+n)
 	}
 	if warnings != 1 {
 		t.Fatalf("ten concurrent calls past the line should print one warning, got %d", warnings)

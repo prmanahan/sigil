@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -25,13 +26,43 @@ func shShellImportsFunctions(t *testing.T) bool {
 	return strings.TrimSpace(string(out)) == "imported"
 }
 
-// Commands the shim runs after the capture, with the token variable in scope.
+// Commands the shim runs after R-16's load, with the token variable in scope.
 // Each is replaced, one at a time, by an exported function that writes the token
 // variable to a file and then runs the real command.
 // `command` itself is on the list: bash lets an exported function replace it,
 // and the shim's `command` prefixes would then run that function instead. The
 // shim removes any such function with `unset -f command` before its first use.
-var shimPostCaptureCommands = []string{"date", "mkdir", "chmod", "printf", "umask", "awk", "[", "command"}
+var shimPostCaptureCommands = []string{"date", "mkdir", "chmod", "printf", "umask", "awk", "[", "command", "mv", "rm"}
+
+// shimCallKinds are the three ways through the shim that hold a token: a mint, a
+// reuse of the stored token and a mint whose store fails. setup prepares the
+// fixture before the functions are exported; skips names the commands that path
+// does not run after the load.
+var shimCallKinds = []struct {
+	name  string
+	setup func(f *shimFixture)
+	skips []string
+	// ran fails when the call did not take the kind's path.
+	ran func(f *shimFixture, res shimResult)
+}{
+	{"minting", func(*shimFixture) {}, []string{"rm"}, func(*shimFixture, shimResult) {}},
+	{"reusing", func(f *shimFixture) { f.mustRun() }, []string{"awk", "mv", "rm"}, func(f *shimFixture, _ shimResult) {
+		f.t.Helper()
+		if n := len(f.helperCalls()); n != 1 {
+			f.t.Fatalf("the call should reuse, helper ran %d times", n)
+		}
+	}},
+	{"failed store", func(f *shimFixture) {
+		if err := os.MkdirAll(f.storedPath(shimOwnRepo), 0o700); err != nil {
+			f.t.Fatal(err)
+		}
+	}, []string{"mv"}, func(f *shimFixture, res shimResult) {
+		f.t.Helper()
+		if n := len(shimLinesWith(res.stderr, shimStorePrefix)); n != 1 {
+			f.t.Fatalf("the store should fail, stderr=%q", res.stderr)
+		}
+	}},
+}
 
 func TestShim_L1_ExportedFunctionCannotReplaceACommandWhileTheTokenIsInScope(t *testing.T) {
 	if !shShellImportsFunctions(t) {
@@ -49,37 +80,48 @@ func TestShim_L1_ExportedFunctionCannotReplaceACommandWhileTheTokenIsInScope(t *
 		return marker
 	}
 	for _, name := range shimPostCaptureCommands {
-		t.Run(name, func(t *testing.T) {
-			f := newShimFixture(t)
-			marker := hijack(f, name)
-			res := f.run("api", "user")
-			if res.exit != 0 {
-				t.Fatalf("exit %d, stderr=%q", res.exit, res.stderr)
+		for _, kind := range shimCallKinds {
+			if slices.Contains(kind.skips, name) {
+				continue
 			}
-			b, _ := os.ReadFile(marker)
-			if strings.Contains(string(b), f.token) {
-				t.Errorf("an exported function %q ran while the token was in scope and read it", name)
-			}
+			t.Run(name+"/"+kind.name, func(t *testing.T) {
+				f := newShimFixture(t)
+				kind.setup(f)
+				marker := hijack(f, name)
+				res := f.run("api", "user")
+				if res.exit != 0 {
+					t.Fatalf("exit %d, stderr=%q", res.exit, res.stderr)
+				}
+				kind.ran(f, res)
+				b, _ := os.ReadFile(marker)
+				if strings.Contains(string(b), f.token) {
+					t.Errorf("an exported function %q ran while the token was in scope and read it", name)
+				}
 
-			// Control: with every `command ` prefix removed, the same function
-			// reads the token, so the scan above can see a leak. For a function
-			// named command there is no prefix to remove: the control removes the
-			// `unset -f command` that deletes it.
-			g := newShimFixture(t)
-			cm := hijack(g, name)
-			controlText := strings.ReplaceAll(shimTrackedText(t), "command ", "")
-			if name == "command" {
-				controlText = shimEdit(t, shimTrackedText(t), [2]string{"unset -f command\n", ""})
-			}
-			g.shim = g.copyOf("no-command-prefix", controlText)
-			if c := g.run("api", "user"); c.exit != 0 {
-				t.Fatalf("control copy exit %d, stderr=%q", c.exit, c.stderr)
-			}
-			cb, _ := os.ReadFile(cm)
-			if !strings.Contains(string(cb), g.token) {
-				t.Errorf("the control copy should let the function read the token, marker holds %q", cb)
-			}
-		})
+				// Control: with every `command ` prefix removed, the same function
+				// reads the token, so the scan above can see a leak. For a function
+				// named command there is no prefix to remove: the control removes the
+				// `unset -f command` that deletes it.
+				g := newShimFixture(t)
+				kind.setup(g)
+				cm := hijack(g, name)
+				controlText := strings.ReplaceAll(shimTrackedText(t), "command ", "")
+				if name == "command" {
+					controlText = shimEdit(t, shimTrackedText(t), [2]string{"unset -f command\n", ""})
+				}
+				// The load without its prefix is still the load at run time.
+				g.shim = g.copyOf("no-command-prefix", controlText)
+				c := g.run("api", "user")
+				if c.exit != 0 {
+					t.Fatalf("control copy exit %d, stderr=%q", c.exit, c.stderr)
+				}
+				kind.ran(g, c)
+				cb, _ := os.ReadFile(cm)
+				if !strings.Contains(string(cb), g.token) {
+					t.Errorf("the control copy should let the function read the token, marker holds %q", cb)
+				}
+			})
+		}
 	}
 }
 
@@ -143,7 +185,7 @@ func (f *shimFixture) installClock(call, payload string) {
 // GIT_ name read uses it too).
 func (f *shimFixture) installMintedCount(payload string) {
 	f.t.Helper()
-	body := "case \"$*\" in\n  *minted*) printf '%s\\n' '" + payload + "'; exit 0 ;;\nesac\n" +
+	body := "case \"$*\" in\n  *'\"minted\"'*) printf '%s\\n' '" + payload + "'; exit 0 ;;\nesac\n" +
 		"exec '" + shimMustLook(f.t, "awk") + "' \"$@\"\n"
 	shimWriteExec(f.t, filepath.Join(f.bin, "awk"), body)
 }

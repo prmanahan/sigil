@@ -1,8 +1,10 @@
 package main_test
 
 // Edge tests for S7's one command, shim/check-gh-shim (spec R-28, plan T8,
-// test plan TP-C0 to TP-C5, plus TP-C6 the token-leak control). Task #4741 in
-// the maintainer's tracker.
+// test plan TP-C0 to TP-C5, plus TP-C6 the token-leak control). TP-C7, TP-C8 and
+// the stored-file check in TP-C5 are from docs/plans/
+// 2026-12-28-lead-session-gh-token-reuse-test-plan.md. Task #4741 in the
+// maintainer's tracker.
 //
 // INVOCATION FORM (plan D16, pinned by T7 and recorded when T7 finished):
 //
@@ -22,7 +24,9 @@ package main_test
 // the test plan and plan D15/D16/D19, never from the command's source. Declared
 // reads: shim_harness_test.go, for process plumbing only (temp roots, the fake
 // harness process, PATH wrapping, shimScanTree, git fixture clones); nothing of
-// shim/check-gh-shim or shim/gh was read. The fakes (gh, helper, the deployed
+// shim/check-gh-shim or shim/gh was read to write an assertion; for the report's
+// seeded checks of TP-C5, TP-C7 and TP-C8, shim/check-gh-shim was read to choose
+// a scratch edit. The fakes (gh, helper, the deployed
 // copy of the shim) and every assertion here are this file's own.
 //
 // The deployed copy is a byte copy of HEAD's shim/gh placed first on PATH as
@@ -303,6 +307,12 @@ func TestEdgeCheckGHShim_GivenCloneResolvesToExpectedRepository_ExitsTwoPrecondi
 		t.Fatal(err)
 	}
 	e.given = same
+	// And a stored token for the expected repository
+	stored := e.edgeSeedStored(edgeExpectedRepo, time.Now().Unix()-60, shimRandomToken(t))
+	before, err := os.ReadFile(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// When the command runs from inside it
 	res := e.run()
 	// Then it exits 2, stderr names preconditions, and neither the fake gh nor the fake helper ran
@@ -313,6 +323,84 @@ func TestEdgeCheckGHShim_GivenCloneResolvesToExpectedRepository_ExitsTwoPrecondi
 	if got := e.helperCount(); got != 0 {
 		t.Errorf("the fake helper must not run before the preconditions hold; it ran %d time(s)", got)
 	}
+	// And the stored file is untouched: a later check never runs
+	if after, err := os.ReadFile(stored); err != nil || !bytes.Equal(before, after) {
+		t.Errorf("the stored file must be byte-identical after a preconditions failure: %q, %v", after, err)
+	}
+}
+
+// edgeStoredPair seeds a usable stored token for the expected repository and
+// another repository's file, and returns both tokens and the other file.
+func (e *edgeFixture) edgeStoredPair() (expected, other, otherPath string, otherBytes []byte) {
+	e.t.Helper()
+	expected, other = shimRandomToken(e.t), shimRandomToken(e.t)
+	now := time.Now().Unix()
+	e.edgeSeedStored(edgeExpectedRepo, now-60, expected)
+	otherPath = e.edgeSeedStored(edgeOtherRepo, now-60, other)
+	b, err := os.ReadFile(otherPath)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return expected, other, otherPath, b
+}
+
+func (e *edgeFixture) edgeFailingHelper() {
+	e.t.Helper()
+	shimWriteExec(e.t, filepath.Join(e.bin, "sigil-helper"), "echo \"$*\" >> '"+e.helperFile+"'\nexit 1\n")
+}
+
+func (e *edgeFixture) edgeExpectUnchangedAndUnprinted(res edgeResult, path string, want []byte, tokens ...string) {
+	e.t.Helper()
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		e.t.Errorf("another repository's stored file changed: %q, %v", got, err)
+	}
+	for _, tok := range tokens {
+		if strings.Contains(res.stdout, tok) || strings.Contains(res.stderr, tok) {
+			e.t.Errorf("the output holds a stored token: stdout %q stderr %q", res.stdout, res.stderr)
+		}
+	}
+}
+
+// TP-C7 / R-28: a stored token does not let the canary pass when nothing can mint.
+func TestEdgeCheckGHShim_StoredTokenAndFailingHelper_FailsPinCanary_TPC7(t *testing.T) {
+	// Control: the seed is usable. With the same failing helper the shim alone
+	// takes it and does not run the helper.
+	c := newEdgeFixture(t)
+	c.edgeFailingHelper()
+	c.edgeStoredPair()
+	if res := c.shimFixture.run("api", "installation/repositories"); res.exit != 0 || c.helperCount() != 0 || c.ghCalls() != 1 {
+		t.Fatalf("seed control: exit %d, helper ran %d, gh ran %d, stderr %q", res.exit, c.helperCount(), c.ghCalls(), res.stderr)
+	}
+	// Given a usable stored token for the expected repository, another
+	// repository's file, and a failing helper
+	e := newEdgeFixture(t)
+	e.edgeFailingHelper()
+	expected, other, otherPath, otherBytes := e.edgeStoredPair()
+	// When the command runs
+	res := e.run()
+	// Then it exits 1 on pin-canary, prints no token, and the other file is unchanged
+	e.expectFailure(res, 1, "pin-canary")
+	e.edgeExpectUnchangedAndUnprinted(res, otherPath, otherBytes, expected, other)
+}
+
+// TP-C8 / R-28: the command deletes the expected repository's stored token, so
+// its canary mints.
+func TestEdgeCheckGHShim_StoredTokenAndWorkingHelper_MintsAndExitsZero_TPC8(t *testing.T) {
+	// Given a usable stored token for the expected repository, another
+	// repository's file, and a working helper
+	e := newEdgeFixture(t)
+	expected, other, otherPath, otherBytes := e.edgeStoredPair()
+	// When the command runs
+	res := e.run()
+	// Then it exits 0, the helper ran once, and the other file is unchanged
+	if res.exit != 0 {
+		t.Errorf("exit = %d, want 0; stdout=%q stderr=%q", res.exit, res.stdout, res.stderr)
+	}
+	if got := e.helperCount(); got != 1 {
+		t.Errorf("the fake helper ran %d time(s), want 1", got)
+	}
+	e.expectNoToken(res)
+	e.edgeExpectUnchangedAndUnprinted(res, otherPath, otherBytes, expected, other)
 }
 
 // TP-C6 / R-28 token control (shared seeded control): a command that also

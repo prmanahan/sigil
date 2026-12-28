@@ -5,7 +5,7 @@ agent runs reach GitHub without a human unlocking the 1Password desktop app. Bui
 reviewed, shipped, and in daily use since. Home: `github.com/prmanahan/sigil`. Licensed Apache-2.0
 (`LICENSE`).
 
-Single flat Go package, 39 Go files, ~11.1k lines (`git ls-files '*.go' | wc -l`, `cat *.go | wc -l`, 2026-11-25).
+Single flat Go package, 43 Go files, ~15.4k lines (`git ls-files '*.go' | wc -l`, `cat *.go | wc -l`, 2026-12-28).
 
 ## Read this before treating anything here as settled
 
@@ -36,9 +36,9 @@ Flat `package main` at the repo root. No `cmd/`, no `internal/`, no subpackages.
 | `.gitleaksignore` | One entry: a known false positive on a test fixture string. Together with the inline `// gitleaks:allow` on the same fixture in `token_narrow_test.go`, it configures the secret scan, which two things run: the `.githooks/pre-commit` hook (`gitleaks git --staged`) and `just secret-scan` (`gitleaks git` for history, then `gitleaks dir` for the tree, **run by hand**). The CI workflow does not run it. Keep both; do not widen either. ⚠ **The `.gitleaksignore` entry is commit-keyed**, so it suppresses only the history scan; the inline `gitleaks:allow` is what covers the staged and tree scans. Measured: the tree scan with `--ignore-gitleaks-allow` reports 1 finding despite the entry (the staged case is inferred from the entry's commit-keyed form, not run) |
 | `.githooks/pre-commit` | Secret scan of the staged change, failing closed: an unreadable staged set (a plain `git diff --cached` preflight), a missing `gitleaks`, a scan error, a finding, **or an `ERR`-level line on gitleaks' stderr even at exit 0** all refuse the commit; only exit 0 and no `ERR` line passes. ⛔ **The stderr check is load-bearing — do not remove it as redundant.** gitleaks 8.30.1 logs a failure of its own git step (measured: `GIT_INDEX_FILE=/dev/null`) at `ERR` and still exits 0 with `no leaks found`, so its exit status alone reads an unscanned change as clean. ⚠ **Per-clone and locally bypassable, and `git commit` only** — `just hooks` installs a *copy* into the clone's git hooks dir (never committed, so it does not travel with a clone), a later edit to `.githooks/pre-commit` needs a re-run, and `git commit --no-verify` skips it. A velocity aid, not a boundary; CI does not run the scan, so no CI layer backs it. Needs `gitleaks` on `PATH` (8.30.1 measured). `precommit_hook_test.go` pins the decision logic with stub `git`/`gitleaks` in the default gate; it does not run a real gitleaks |
 | `.githooks/gitleaks-tree.toml` | Config for `just secret-scan`'s tree half only (explicit `-c`, never auto-loaded): default rules plus an allowlist of `^\.claude/worktrees/` so sibling worktrees do not produce false hits. Deliberately not a root `.gitleaks.toml`, which gitleaks would load for every scan, the hook included |
-| `shim/gh` | The `gh` shim for agent sessions: a POSIX `#!/bin/sh` script, run in place by the tests and deployed by hand (not by any recipe). It resolves the session's repository from the harness process (`CLAUDE_PID` → `lsof` cwd → the clone's `origin`), mints through `sigil-helper token --landing`, and `exec`s the real `gh` with the token in that one child's environment. It is a control on a trust boundary and a **control surface**: review a change to it as one, and widen narrowly. Invariants and traps are in *The `gh` shim*, below |
+| `shim/gh` | The `gh` shim for agent sessions: a POSIX `#!/bin/sh` script, run in place by the tests and deployed by hand (not by any recipe). It resolves the session's repository from the harness process (`CLAUDE_PID` → `lsof` cwd → the clone's `origin`), takes the repository's stored token or mints one through `sigil-helper token --landing`, and `exec`s the real `gh` with the token in that one child's environment. It is a control on a trust boundary and a **control surface**: review a change to it as one, and widen narrowly. Invariants and traps are in *The `gh` shim*, below |
 | `shim/check-gh-shim` | S7's one command (spec R-28): a POSIX `#!/bin/sh` script, run in place, that checks the deployed `gh` against HEAD's committed `shim/gh` by git object id (the same bytes, as `git hash-object` names them), runs the pin canary and the login check through it. Usage `check-gh-shim <owner/repo> <clone-path>`; exit 0 pass, 1 fail, 2 inconclusive. A **control surface**, like the shim. See *`check-gh-shim`*, below. Tests: `shim_check_test.go` |
-| `shim_*_test.go` | The shim's tests (`package main_test`). `shim_harness_test.go` builds a fixture per test: fakes for `sigil-helper`, the real `gh` and (on Linux) `lsof`, a fake harness process, and a PATH and environment built from scratch. `shim_static_test.go` is the lexical check of R-14 over the script's text, with its 20 seeded copies; `shim_secret_test.go` holds the three *macOS runtime* tests |
+| `shim_*_test.go` | The shim's tests (`package main_test`). `shim_harness_test.go` builds a fixture per test: fakes for `sigil-helper`, the real `gh` and (on Linux) `lsof`, a fake harness process, and a PATH and environment built from scratch. `shim_static_test.go` is the lexical check of R-14 over the script's text, with its 24 seeded copies; `shim_reuse_test.go` holds the stored token (R-16); `shim_secret_test.go` holds the three *macOS runtime* tests |
 | **Control surfaces** | `.githooks/`, `.githooks/gitleaks-tree.toml` and `.gitleaksignore` decide what the secret scan sees or suppresses; `.github/**`, the justfile's `ci`/`check`/`test`/`vet`/`fmt-check` recipes and the `go` line in `go.mod` decide what CI checks, because under `pull_request` a PR's own workflow and justfile define its check. The `gh` shim's `SessionStart` hook entry, in the user-level `~/.claude/settings.json` (outside this repository; its text is in the README), decides whether agent sessions reach the shim at all, and it fails open and silently: an edit to it adds or removes that one entry and never restores the whole file. The first two statements of `~/.local/bin/sigil-helper`, also outside this repository, keep the service-account token and sigil's GitHub tokens off stderr and its sign-in on GitHub, and their loss is silent until the lead's read-back (R-50 item 3). A change to any of them is a change to a control: review it as one, and widen narrowly (never disable) |
 
 ⚠ **`unexported` buys nothing here.** One package, no import boundary — every identifier is
@@ -55,12 +55,12 @@ just check
 ```
 
 Chains `vet` → `fmt-check` → `test` (`go vet ./...`, `test -z "$(gofmt -l .)"`,
-`go test ./...`). **Measured: all green, exit 0
-(`go test -count=1 -v ./...`). 270 top-level tests pass, 3 skip, 0 fail.**
+`go test ./...`). **Measured 2026-12-28
+(`go test -count=1 -v ./...`, macOS): 296 top-level tests pass, 3 skip, 0 fail, exit 0.**
 ⚠ **State the counting method, because it has already drifted once**: this number is
 top-level only — `go test -count=1 -v ./...` then `grep -c '^--- PASS'` and `'^--- SKIP'`,
-which counts neither subtests nor `TestMain`. The tree holds 274 `func Test` (`cat *_test.go | grep -c '^func Test'`); one is `TestMain`,
-leaving 273 top-level tests = 270 pass + 3 skip (same method). The three skips are
+which counts neither subtests nor `TestMain`. The tree holds 300 `func Test` (`cat *_test.go | grep -c '^func Test'`); one is `TestMain`,
+leaving 299 top-level tests = 296 pass + 3 skip (same method). The three skips are
 `TestCLI_HelperGet_ValidGitHubPath`, `TestCLI_LeakScan_TokenNotInStderr` and
 `TestCLI_Landing_LeakScan_TokenOnStdoutOnly`, all gated on the 1Password variables.
 **`just ci` is `check` plus `govulncheck`, and it is what GitHub runs** (`.github/workflows/ci.yml`, on
@@ -402,7 +402,8 @@ Stated in `main.go`'s header comment. Each names what breaking it costs.
   select all repositories. Do not weaken `verifyNarrowedGrant` to a single
   `permissions["metadata"]=="read"` check, which passes the first of these silently.
 - **A `--landing` token is verified against GitHub's actual grant before it is trusted or printed,
-  and is never cached.** `token_landing.go`'s `verifyLandingGrant` is exact-match in both
+  and is never cached.** (`sigil` never caches it; the `gh` shim stores the one it was handed, see
+  *The `gh` shim*.) `token_landing.go`'s `verifyLandingGrant` is exact-match in both
   directions: the permission map equals the five-permission constant (keys and levels),
   `repository_selection` is `selected`, exactly one repository is listed, and its name equals the
   requested one. Any mismatch revokes the token and returns an error carrying key names,
@@ -433,24 +434,38 @@ Stated in `main.go`'s header comment. Each names what breaking it costs.
 
 ## The `gh` shim (`shim/gh`) — do not regress these
 
-Not wired into any session until a hand deploy; the spec is `docs/specs/lead-session-gh-token.md`
+A hand deploy places it, so a session runs the copy last placed and not this tree's; the spec is `docs/specs/lead-session-gh-token.md`
 (R-8 to R-24, R-39). The wiring is one user-level `SessionStart` hook entry that prepends the shim
 directory through `CLAUDE_ENV_FILE`, with no matcher and no condition; no shell start-up file is
 edited (R-25). ⛔ **The hook entry is a control surface:** review a change to it as one. A session it
 misses runs the real `gh` and nothing reports it. Deploy, reversal and the guarded settings edit are
 in the README.
 
-- **The token reaches `gh` only as an assignment prefix on the final `exec`.** Never argv, never
-  printed, never in a file. The token variable is `_sgs_tok`, not `GH_TOKEN`; `GH_TOKEN`
+- **The token reaches `gh` only as an assignment prefix on the final `exec`.** Never argv of a
+  program, never printed, and in one file only: the stored token below. The token variable is `_sgs_tok`, not `GH_TOKEN`; `GH_TOKEN`
   takes it in the hand-off only. ⛔ **Do not call `env` in the script**: `env GH_TOKEN=… gh` puts the
   token on `env`'s argv, where `ps` shows it.
+- **The stored token (R-16): `~/.cache/sigil/gh-shim/<owner>+<repo>`**, `0600` in a `0700`
+  directory, one line `<epoch seconds> TAB <owner/repo> TAB <token>`, reused while less than 3000 s
+  old. The load is one `command awk` whose exit status decides; anything it rejects mints, silently,
+  and the rejected token never reaches `gh`. The store writes `.tmp.<pid>` (no `+`, so no
+  repository's file) under noclobber and renames it, after `not_regular` on the target, because `mv`
+  onto a directory moves the file inside it. A failed store prints one `gh shim: store:` line and the
+  call goes on. ⛔ **The `>/dev/null` on the store's and the record's subshells is load-bearing:**
+  bash 3.2 keeps the line of a `printf` whose redirected write failed and flushes it to the call's
+  stdout on exit, which printed the token (`TestShim_R16_AFailedWriteReachesNeitherStream`). ⚠ The load shows the file's form, age and
+  repository, never who wrote it (`RISK-G`).
+  ⛔ **The one validity `case` covers both sources and sits before the store.** Without it, an `awk`
+  that exits 0 and prints nothing hands `gh` an empty `GH_TOKEN`
+  (`TestShim_R16_ALoadThatPrintsNothingDoesNotStartGH`). No lock: calls that start together with
+  nothing stored each mint.
 - **`set +x +v +a` is the first statement, and the first line is exactly `#!/bin/sh`.** An inherited
   `SHELLOPTS=xtrace` would trace the landing token, and the service-account token too in a wrapper that
   has lost its own `set +x +v +a`; `allexport` would export the token variable to every child.
   Both are *macOS runtime* only: Linux `dash` ignores `SHELLOPTS`, so CI's Linux job skips the three
   tests that prove it. ⚠ **CI runs `go test` without `-v`, so a skip is invisible there**: read
   the macOS `-v` output as the spec's "Where each criterion runs" says.
-- **`unset _sgs_tok` before the capture is load-bearing.** A variable of that name that
+- **`unset _sgs_tok` before the load is load-bearing.** A variable of that name that
   arrived exported would otherwise keep its export mark and carry the token to the children the
   shim starts before the `exec`. `TestShim_R14_InheritedExportOfTheTokenVariable` fails without it.
 - **Both git reads run in a subshell with every `GIT_`-prefixed variable unset**, with the names read
@@ -459,7 +474,7 @@ in the README.
 - **It fails closed with one `gh shim: <class>:` line** (`home`, `real-gh`, `no-repo`, `refused`,
   `mint-failed`). The helper's stderr passes through, so a `mint-failed` call can write more than one
   line. An unwritable record warns once (`gh shim: record:`) and never stops the call.
-- **The volume warning (step 7) fires when `(N + 52) x reads_per_mint_tenths >= 7 x daily_limit`**, in
+- **The volume warning (step 7) runs after a mint only, and fires when `(N + 52) x reads_per_mint_tenths >= 7 x daily_limit`**, in
   integers: 182 at the shipped 30 tenths and 1000, 154 at 34. The two constants are single assignment
   lines in the script and the tests edit copies by those exact lines. ⛔ **A change to either constant
   recomputes R-23's two figures in the same change** (`shim_volume_test.go`'s property test follows
@@ -482,19 +497,19 @@ in the README.
 - **No `set -e`, no locale assignment, and the only `export` is the restore of `GODEBUG` and
   `SIGIL_GITHUB_API_URL` (below).** The real `gh` must get the caller's environment unchanged apart
   from FD-4's list (FD-7).
-- **`shim_postcapture_test.go` derives every command run after the token capture and checks
+- **`shim_postcapture_test.go` derives every command run after the load returns and checks
   `shimPostCaptureCommands` against it**; it parses only the grammar the shim uses and fails on the rest.
   It also fails on a missing `command` prefix, and refuses `trap`, `eval`, `alias`, `.`, a variable as a
   command name and `command` with an option anywhere in the script.
 - **The static check is lexical and says so.** `shim_static_test.go` fails closed on syntax it does not
   understand (backticks, line continuations), so a harmless-looking rewrite of the script may need the
-  check taught the new shape first. Its 20 seeded copies are anchored on the script's exact lines; an
+  check taught the new shape first. Its 24 seeded copies are anchored on the script's exact lines; an
   edit to an anchored line fails the seeds loudly (anchor not found) rather than silently.
 - **Known gap, accepted:** R-12's exactly-one-line holds up to trailing empty lines: command
   substitution strips them, and R-14's capture shape forecloses checking. The same applies to the
   `origin` read. Accepted by the maintainer as a spec erratum, 2026-11-25.
 - **Accepted risk, above the bar (`RISK-E`, register entry `R-0005`):** the `command` prefixes and
-  `unset -f command` (below) are not full protection. Between that `unset` and the token capture the
+  `unset -f command` (below) are not full protection. Between that `unset` and the load the
   script runs unprefixed `[` tests and one `read`, so under bash an exported function with either name
   can define a new `command` and reach the token, or turn tracing back on, after which only the
   wrapper's own `set +x +v +a` keeps the service-account token off stderr; one named `sigil-helper`
@@ -502,7 +517,7 @@ in the README.
   maintainer's ruling.
 - **R-39 compares file identity only** (`-ef`, plus a `[ -e "$0" ]` guard because `-ef` answers
   false, not an error, for a path it cannot stat). A real-`gh` path that is a wrapper running `gh`
-  from `PATH` re-enters the shim and mints on every pass. That limit is recorded, not checked.
+  from `PATH` re-enters the shim on every pass, and mints on each pass with no usable stored token. That limit is recorded, not checked.
 - **FD-7: `gh` gets the caller's environment unchanged apart from FD-4's list.** Four mechanisms
   hold that and the helper's protection together.
   - **`GODEBUG` and `SIGIL_GITHUB_API_URL` are absent from the helper, and exact for `gh`.** The helper
@@ -523,7 +538,7 @@ in the README.
     is unset before its first assignment, so the shim's value does not leak
     (`TestShim_InternalNamesAreNotExportedToGH` derives the names from the script, fails on one without
     the prefix and on a miss in the `unset` line). A new variable takes the prefix and joins the line.
-  - **`command` in front of every command that runs after the token capture**, so an exported shell
+  - **`command` in front of every command that runs after the load**, so an exported shell
     function of that name (bash imports `BASH_FUNC_name%%`; dash does not) is not run with the token
     variable in reach, unless a function planted earlier has redefined `command` (`RISK-E`, above); and
     **`unset -f command`** right after `set +x +v +a`, because bash lets an exported
@@ -531,11 +546,11 @@ in the README.
     unset removes an imported `command` under bash 3.2 and is harmless under dash).
     `export` needs no prefix: a special builtin is found before a function in posix mode (measured: the
     shadowing test's control copy cannot make an `export` function run).
-  - **The clock's two readings are digits, checked before the arithmetic**, because a value such as
+  - **The clock's readings are digits, checked before the arithmetic**, because a value such as
     `x[$(cmd)]` runs `cmd` there, and a leading zero (`0?*` arm) is refused too, because `08` aborts
     `$(( ))` with no class line. The same arm guards the minted count. A bad reading is refused as
-    `mint-failed` with an empty `mint_seconds`. **The starting reading is checked before the helper
-    runs**, so a bad clock refuses before any token is minted and dropped; the record is a
+    `mint-failed` with an empty `mint_seconds`. **The starting reading is checked before the load and
+    the helper**, so a bad clock refuses before any token is loaded, or minted and dropped; the record is a
     `mint-failed` line with empty `mint_seconds` (the Data Model's "empty when no mint was attempted").
     The ending reading, checked after the mint, is recorded the same way.
 - **`git_clean` fails closed when `awk` fails**: the names are captured first and the sentinel
@@ -563,6 +578,9 @@ resolve from inside the clone, so the command does not start.
   hold** (D19): the given clone's origin must resolve to a repository other than the expected one
   (compared case-insensitively) and the working directory must be inside the given clone. Both
   precede any shim call, so a refused run mints nothing.
+- **It deletes the expected repository's stored token before the canary** (R-28), after reading the
+  start time, so the call has to mint; a token stored earlier would pass a `sigil` that cannot mint.
+  A deletion that fails is a `pin-canary` failure. No earlier check that fails deletes anything.
 - **It holds no token and prints none.** It never echoes the shim's output; a mismatch reports a
   reason, not the text. The shared seeded control (a copy that prints the token on stdout or stderr)
   is in `shim_check_test.go`.
@@ -615,7 +633,7 @@ resolve from inside the clone, so the command does not start.
   stays red on an edit to the shim by design.
 - **The login check is negative by design:** only a line that is exactly `User` fails; a failing
   call passes. `gh`'s own stderr on that call is dropped, but lines beginning `gh shim:` (the shim's
-  record and volume-warning lines) pass through; the call's exit status travels on fd 4 around the
+  record, store and volume-warning lines) pass through; the call's exit status travels on fd 4 around the
   filter, so it is gh's and not the filter's, and the script captures it into the output string, where
   no decision reads it (only a line that is exactly `User` decides). gh's fd 4 is closed, so gh cannot
   write into that stream. Its positive control is R-36's one-time S4 control, not this command.

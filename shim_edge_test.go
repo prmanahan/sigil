@@ -3,7 +3,10 @@ package main_test
 // Edge tests of the tracked gh shim (shim/gh), task T6 of task #4741 in the
 // maintainer's tracker. Each test is one scenario of docs/plans/
 // 2026-11-25-lead-session-gh-token-test-plan.md, section 3.2 (TP-S), and
-// carries its TP id and the spec requirement it checks.
+// carries its TP id and the spec requirement it checks. TP-S27 to TP-S33, and
+// the changes to TP-S12, TP-S14 and TP-S22 for the stored token (spec R-16),
+// are from docs/plans/2026-12-28-lead-session-gh-token-reuse-test-plan.md;
+// TP-S27 replaces TP-S13.
 //
 // Black-box. The shim is run in place as a process; the assertions read its
 // exit status, stdout, stderr, the record and marker files it writes under a
@@ -20,14 +23,17 @@ package main_test
 // Process plumbing still reused from shim_harness_test.go, and nothing else:
 // newShimFixture (the two temporary roots, the PATH of wrapper scripts for awk,
 // grep, date, git and the rest, the default environment, the clone and the fake
-// harness process it starts), startHarness, newClone, setEnv/unsetEnv, run, the
+// harness process it starts), startHarness, newClone, setEnv/unsetEnv, run, runErr, the
 // fixture's path fields (root, fx, bin, home, tmp, callDir, shim, token),
 // shimTrackedPath, shimRandomToken and shimScanTree. newShimFixture also installs
 // the implementer's default fake helper, fake gh and (on Linux) fake lsof; the
 // edge fakes overwrite all three at the same paths, before any call runs.
 //
-// Declared reads. Spec and test plan only. For the seeded checks of the report,
+// Declared reads. Spec and test plans only. For the seeded checks of the report,
 // shim/gh was read to choose a scratch edit; no assertion was shaped on it.
+//
+// A seeded stored token that the shim cannot load makes "the shim mints" pass for
+// nothing, so each scenario that seeds one also sees the same seed helper reused.
 //
 // Assertions follow D17 and D18 of the plan: the record's time is asserted as
 // ISO 8601 UTC with a Z suffix, mint_seconds only as a decimal number or empty,
@@ -40,7 +46,6 @@ package main_test
 // allow entry is added.
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +54,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -304,20 +310,26 @@ func (f *shimFixture) edgeExpectNoRecord() {
 	}
 }
 
-// edgeAssertRecord asserts the Data Model's call record line, R-21: exactly one
-// line, five tab-separated fields in order, the time ISO 8601 UTC to the second
-// with Z (and on the file's UTC date), the repository as given, class narrowed
-// exactly when the outcome is minted, the outcome in the closed set and as
-// given, and mint_seconds a decimal number for minted, empty for no-repo and
-// refused, and empty or a decimal for mint-failed (empty when the shim refused
-// before attempting a mint, as on a clock refusal).
+// edgeAssertRecord asserts that the record holds exactly one line and that it is
+// edgeCheckRecord's line for repo and outcome.
 func (f *shimFixture) edgeAssertRecord(repo, outcome string) {
 	f.t.Helper()
 	recs := f.edgeReadRecords()
 	if len(recs) != 1 {
 		f.t.Fatalf("expected exactly one record line, got %d: %q", len(recs), recs)
 	}
-	r := recs[0]
+	f.edgeCheckRecord(recs[0], repo, outcome)
+}
+
+// edgeCheckRecord asserts the Data Model's call record line, R-21: five
+// tab-separated fields in order, the time ISO 8601 UTC to the second with Z (and
+// on the file's UTC date), the repository as given, class narrowed exactly when
+// the outcome is minted or reused, the outcome in the closed set and as given,
+// and mint_seconds a decimal number for minted, empty for reused, no-repo and
+// refused, and empty or a decimal for mint-failed (empty when the shim refused
+// before attempting a mint, as on a clock refusal).
+func (f *shimFixture) edgeCheckRecord(r edgeRecord, repo, outcome string) {
+	f.t.Helper()
 	if n := len(strings.Split(r.raw, "\t")); n != 5 {
 		f.t.Fatalf("record line has %d tab-separated fields, want 5: %q", n, r.raw)
 	}
@@ -334,7 +346,7 @@ func (f *shimFixture) edgeAssertRecord(repo, outcome string) {
 		f.t.Errorf("repo = %q, want %q", r.repo, repo)
 	}
 	switch r.outcome {
-	case "minted", "mint-failed", "no-repo", "refused":
+	case "minted", "reused", "mint-failed", "no-repo", "refused":
 	default:
 		f.t.Errorf("outcome %q is outside the closed set", r.outcome)
 	}
@@ -342,7 +354,7 @@ func (f *shimFixture) edgeAssertRecord(repo, outcome string) {
 		f.t.Errorf("outcome = %q, want %q", r.outcome, outcome)
 	}
 	wantClass := "none"
-	if outcome == "minted" {
+	if outcome == "minted" || outcome == "reused" {
 		wantClass = "narrowed"
 	}
 	if r.class != wantClass {
@@ -434,6 +446,96 @@ func (f *shimFixture) edgeBlockStateDir() {
 		f.t.Fatal(err)
 	}
 }
+
+// ---- edge helpers: the stored token (R-16, Data Model) -------------------------
+
+// edgeStoreDir and edgeStorePath spell R-16's location from HOME, as the spec
+// does.
+func (f *shimFixture) edgeStoreDir() string {
+	return filepath.Join(f.home, ".cache", "sigil", "gh-shim")
+}
+
+func (f *shimFixture) edgeStorePath(repo string) string {
+	return filepath.Join(f.edgeStoreDir(), strings.Replace(repo, "/", "+", 1))
+}
+
+// edgeSeedStored writes a well-formed stored token for repo, minted at mintedAt
+// (Unix seconds): one line of three tab-separated fields, 0600, in a 0700
+// directory. It returns the path.
+func (f *shimFixture) edgeSeedStored(repo string, mintedAt int64, token string) string {
+	f.t.Helper()
+	if err := os.MkdirAll(f.edgeStoreDir(), 0o700); err != nil {
+		f.t.Fatalf("mkdir stored-token dir: %v", err)
+	}
+	p := f.edgeStorePath(repo)
+	line := strconv.FormatInt(mintedAt, 10) + "\t" + repo + "\t" + token + "\n"
+	if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+		f.t.Fatalf("seed stored token: %v", err)
+	}
+	return p
+}
+
+// edgeStoredFields reads repo's stored file and asserts it is one line, ending
+// with a newline, of three tab-separated fields.
+func (f *shimFixture) edgeStoredFields(repo string) []string {
+	f.t.Helper()
+	b, err := os.ReadFile(f.edgeStorePath(repo))
+	if err != nil {
+		f.t.Fatalf("read the stored token of %s: %v", repo, err)
+	}
+	s := string(b)
+	if strings.Count(s, "\n") != 1 || !strings.HasSuffix(s, "\n") {
+		f.t.Fatalf("stored file should be one line ending with a newline, got %q", s)
+	}
+	fields := strings.Split(strings.TrimSuffix(s, "\n"), "\t")
+	if len(fields) != 3 {
+		f.t.Fatalf("stored line should hold three tab-separated fields, got %q", s)
+	}
+	return fields
+}
+
+func (f *shimFixture) edgeRemoveStored(repo string) {
+	f.t.Helper()
+	if err := os.Remove(f.edgeStorePath(repo)); err != nil {
+		f.t.Fatalf("remove the stored token of %s: %v", repo, err)
+	}
+}
+
+// edgeFixedClock puts a `date` first on PATH that prints now for `+%s` and hands
+// every other call to the real date.
+func (f *shimFixture) edgeFixedClock(now int64) {
+	f.t.Helper()
+	real, err := exec.LookPath("date")
+	if err != nil {
+		f.t.Fatalf("required tool date is not installed: %v", err)
+	}
+	edgeWriteScript(f.t, filepath.Join(f.bin, "date"),
+		"for a in \"$@\"; do\n  [ \"$a\" = '+%s' ] && { echo "+strconv.FormatInt(now, 10)+"; exit 0; }\ndone\n"+
+			"exec "+edgeQuote(real)+" \"$@\"\n")
+}
+
+// edgeNow is the fixed clock of the age scenarios. It is far from the real time,
+// so a shim that did not read the fake clock would not reuse the seed control.
+const edgeNow = int64(1700000000)
+
+// edgeSeedIsReused is the control for a seeded stored token: on a fresh fixture
+// with the fixed clock and the helper behaviour given, a token seeded 60 seconds
+// old reaches gh and the helper does not run.
+func edgeSeedIsReused(t *testing.T, helperStatus int) {
+	t.Helper()
+	f := edgeNewFixture(t)
+	f.edgeFixedClock(edgeNow)
+	f.edgeHelperPrints(f.token, "", helperStatus)
+	seeded := shimRandomToken(t)
+	f.edgeSeedStored(edgeRepo, edgeNow-60, seeded)
+	res := f.run("api", "user")
+	if res.exit != 0 || f.edgeGHEnv()["GH_TOKEN"] != seeded {
+		t.Fatalf("seed control: a 60-second-old stored token should reach gh; exit %d, stderr %q", res.exit, res.stderr)
+	}
+	f.edgeExpectNoHelperCall()
+}
+
+const edgeRepo = "fixowner/fixrepo"
 
 // TP-S0 (R-8): the tracked shim exists and is executable; the tests run it in
 // place. Fails, never skips, when it is missing.
@@ -587,31 +689,37 @@ func edgeFileHolds(path, needle string) bool {
 	return err == nil && strings.Contains(string(b), needle)
 }
 
-// TP-S12 (R-14): the token is in neither fake's argv, not in the shim's own
-// output, and in no file under the test root. Control: the same scan finds a
+// TP-S12 (R-14): on a minting call and on a reusing one the token is in neither
+// fake's argv and not in the shim's own output, and the one file under the test
+// root that holds it is the stored file. Control: the same scan also finds a
 // planted token.
 func TestShimEdge_S12_TokenLeavesOnlyThroughTheEnvironment(t *testing.T) {
 	f := edgeNewFixture(t)
-	res := f.run("api", "user")
-	if res.exit != 0 {
-		t.Fatalf("exit = %d, stderr %q", res.exit, res.stderr)
-	}
-	if got := f.edgeGHEnv()["GH_TOKEN"]; got != f.token {
-		t.Fatalf("precondition: the fake gh's GH_TOKEN = %q, want the helper's line", got)
-	}
-	for _, p := range []string{f.edgeGHArgvPath(), f.edgeHelperArgvPath()} {
-		if edgeFileHolds(p, f.token) {
-			t.Errorf("the token is in an argv record: %s", p)
+	for _, call := range []string{"minting", "reusing"} {
+		res := f.run("api", "user")
+		if res.exit != 0 {
+			t.Fatalf("%s call: exit = %d, stderr %q", call, res.exit, res.stderr)
+		}
+		if got := f.edgeGHEnv()["GH_TOKEN"]; got != f.token {
+			t.Fatalf("precondition, %s call: the fake gh's GH_TOKEN = %q, want the helper's line", call, got)
+		}
+		for _, p := range []string{f.edgeGHArgvPath(), f.edgeHelperArgvPath()} {
+			if edgeFileHolds(p, f.token) {
+				t.Errorf("%s call: the token is in an argv record: %s", call, p)
+			}
+		}
+		if len(f.edgeGHArgv()) != 2 {
+			t.Errorf("precondition, %s call: fake gh argv should be the call's two arguments, got %q", call, f.edgeGHArgv())
+		}
+		if strings.Contains(res.stdout, f.token) || strings.Contains(res.stderr, f.token) {
+			t.Errorf("%s call: the token is in the shim's own output: stdout %q stderr %q", call, res.stdout, res.stderr)
+		}
+		if hits := shimScanTree(t, f.root, f.token); len(hits) != 1 || hits[0] != f.edgeStorePath(edgeRepo) {
+			t.Errorf("%s call: the only file holding the token should be %s, got %v", call, f.edgeStorePath(edgeRepo), hits)
 		}
 	}
-	if len(f.edgeGHArgv()) != 2 {
-		t.Errorf("precondition: fake gh argv should be the call's two arguments, got %q", f.edgeGHArgv())
-	}
-	if strings.Contains(res.stdout, f.token) || strings.Contains(res.stderr, f.token) {
-		t.Errorf("the token is in the shim's own output: stdout %q stderr %q", res.stdout, res.stderr)
-	}
-	if hits := shimScanTree(t, f.root, f.token); len(hits) != 0 {
-		t.Errorf("files under the test root hold the token: %v", hits)
+	if n := len(f.edgeHelperCalls()); n != 1 {
+		t.Fatalf("precondition: the second call should reuse; the helper ran %d times, want 1", n)
 	}
 	// Control: the scan finds a token planted under TMPDIR.
 	planted := shimRandomToken(t)
@@ -623,43 +731,18 @@ func TestShimEdge_S12_TokenLeavesOnlyThroughTheEnvironment(t *testing.T) {
 	}
 }
 
-// TP-S13 (R-16): two consecutive calls run the helper twice with two tokens;
-// neither is under the test root afterwards. Control as TP-S12.
-func TestShimEdge_S13_EachCallMintsItsOwnToken(t *testing.T) {
-	f := edgeNewFixture(t)
-	tokFile := filepath.Join(f.fx, "edge-tokens")
-	prefix := shimRandomToken(t)
-	f.edgeInstallHelper(fmt.Sprintf("t=%s$$\nprintf '%%s\\n' \"$t\" >> %s\nprintf '%%s\\n' \"$t\"", prefix, edgeQuote(tokFile)))
-	for i := 0; i < 2; i++ {
-		if res := f.run("api", "user"); res.exit != 0 {
-			t.Fatalf("call %d: exit %d, stderr %q", i, res.exit, res.stderr)
-		}
-	}
-	if n := len(f.edgeHelperCalls()); n != 2 {
-		t.Fatalf("the helper ran %d times, want 2", n)
-	}
-	toks := edgeReadLines(tokFile)
-	if len(toks) != 2 || toks[0] == toks[1] {
-		t.Fatalf("expected two different tokens, got %q", toks)
-	}
-	for _, tok := range toks {
-		if hits := shimScanTree(t, f.root, tok); len(hits) != 0 {
-			t.Errorf("files under the test root hold a token: %v", hits)
-		}
-	}
-	planted := toks[0]
-	if err := os.WriteFile(filepath.Join(f.tmp, "planted"), []byte(planted), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if hits := shimScanTree(t, f.root, planted); len(hits) != 1 {
-		t.Errorf("control: the scan should find the planted token once, got %v", hits)
-	}
-}
-
-// TP-S14 (R-19): the shim never reads a repository from the call.
+// TP-S14 (R-19): the shim never reads a repository from the call. Each case mints
+// for the session's repository, with a usable stored token waiting under each
+// repository the call aims at.
 func TestShimEdge_S14_RepositoryIsNeverReadFromTheCall(t *testing.T) {
+	edgeSeedIsReused(t, 0)
+
 	f := edgeNewFixture(t)
 	other := f.newClone("other-clone", "https://github.com/otherowner/otherrepo")
+	sentinel := shimRandomToken(t)
+	now := time.Now().Unix()
+	f.edgeSeedStored("other/x", now-60, sentinel)
+	f.edgeSeedStored("otherowner/otherrepo", now-60, sentinel)
 	cases := []struct {
 		name string
 		dir  string
@@ -671,6 +754,9 @@ func TestShimEdge_S14_RepositoryIsNeverReadFromTheCall(t *testing.T) {
 		{"-R", f.callDir, nil, []string{"issue", "list", "-R", "other/x"}},
 	}
 	for i, c := range cases {
+		if i > 0 {
+			f.edgeRemoveStored(edgeRepo)
+		}
 		f.callDir = c.dir
 		for k, v := range c.env {
 			f.setEnv(k, v)
@@ -685,6 +771,9 @@ func TestShimEdge_S14_RepositoryIsNeverReadFromTheCall(t *testing.T) {
 		}
 		if got := strings.Join(calls[i], " "); got != "token --landing fixowner/fixrepo" {
 			t.Errorf("%s: helper argv = %q, want the session's fixowner/fixrepo", c.name, got)
+		}
+		if got := f.edgeGHEnv()["GH_TOKEN"]; got != f.token {
+			t.Errorf("%s: GH_TOKEN = %q, want the token minted for the session's repository (sentinel %q)", c.name, got, sentinel)
 		}
 		if got := f.edgeGHArgv(); strings.Join(got, "\x00") != strings.Join(c.argv, "\x00") {
 			t.Errorf("%s: fake gh argv = %q, want %q", c.name, got, c.argv)
@@ -844,8 +933,13 @@ func TestShimEdge_S22_NoSecondWarningTheSameDay(t *testing.T) {
 	if len(edgeLinesWithPrefix(first.stderr, "gh shim: volume warning:")) != 1 {
 		t.Fatalf("precondition: the first call should warn once, stderr %q", first.stderr)
 	}
+	// A second call would reuse and never reach the check; make it mint.
+	f.edgeRemoveStored(edgeRepo)
 	second := f.run("api", "user")
 	edgeSameDay(t, day)
+	if n := len(f.edgeHelperCalls()); n != 2 {
+		t.Fatalf("precondition: the second call should mint; the helper ran %d times, want 2", n)
+	}
 	if second.exit != 0 {
 		t.Fatalf("second call exit %d, stderr %q", second.exit, second.stderr)
 	}
@@ -918,5 +1012,303 @@ func TestShimEdge_S26_ClassLinePrecedesRecordLine_MintFailed(t *testing.T) {
 	f.edgeAssertClass(res, "mint-failed")
 	if n := len(edgeLinesWithPrefix(res.stderr, "gh shim: record:")); n != 1 {
 		t.Errorf("precondition: the unwritable record should print one `gh shim: record:` line, got %d in %q", n, res.stderr)
+	}
+}
+
+// edgeTokenPerRunHelper installs a helper that prints a different token on each
+// run, prefix plus its process id.
+func (f *shimFixture) edgeTokenPerRunHelper(prefix string) {
+	f.t.Helper()
+	f.edgeInstallHelper("printf '%s\\n' " + edgeQuote(prefix) + "$$")
+}
+
+// TP-S27 (R-16, R-21): the first call mints and stores, the second reuses.
+func TestShimEdge_S27_SecondCallReusesTheStoredToken(t *testing.T) {
+	// Given nothing stored and a helper that prints a different token on each run
+	f := edgeNewFixture(t)
+	f.edgeTokenPerRunHelper(shimRandomToken(t))
+	day := edgeToday()
+	before := time.Now().Unix()
+	// When two calls run
+	var got [2]string
+	for i := range got {
+		if res := f.run("api", "user"); res.exit != 0 {
+			t.Fatalf("call %d: exit %d, stderr %q", i+1, res.exit, res.stderr)
+		}
+		got[i] = f.edgeGHEnv()["GH_TOKEN"]
+	}
+	after := time.Now().Unix()
+	edgeSameDay(t, day)
+	// Then the helper ran once and both gh runs got the first token
+	if n := len(f.edgeHelperCalls()); n != 1 {
+		t.Fatalf("the helper ran %d times, want 1", n)
+	}
+	if n := f.edgeGHRunCount(); n != 2 {
+		t.Fatalf("the fake gh ran %d times, want 2", n)
+	}
+	if got[0] == "" || got[0] != got[1] {
+		t.Errorf("both calls should hand gh the first token, got %q", got)
+	}
+	// And the record is minted then reused
+	recs := f.edgeReadRecords()
+	if len(recs) != 2 {
+		t.Fatalf("want two record lines, got %q", recs)
+	}
+	f.edgeCheckRecord(recs[0], edgeRepo, "minted")
+	f.edgeCheckRecord(recs[1], edgeRepo, "reused")
+	// And the stored file holds three fields, 0600, in a 0700 directory
+	fields := f.edgeStoredFields(edgeRepo)
+	at, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || strings.HasPrefix(fields[0], "0") || at < before || at > after {
+		t.Errorf("minted_at = %q, want the epoch seconds of this run (%d to %d)", fields[0], before, after)
+	}
+	if fields[1] != edgeRepo || fields[2] != got[0] {
+		t.Errorf("stored repo/token = %q/%q, want %q/%q", fields[1], fields[2], edgeRepo, got[0])
+	}
+	for path, want := range map[string]os.FileMode{f.edgeStorePath(edgeRepo): 0o600, f.edgeStoreDir(): 0o700} {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("%s mode = %v, want %v", path, fi.Mode().Perm(), want)
+		}
+	}
+}
+
+// TP-S28 (R-16): a token 3,600 seconds old is replaced by a new mint.
+func TestShimEdge_S28_AnExpiredStoredTokenIsReplaced(t *testing.T) {
+	// Control: the same seed 60 seconds old is reused
+	edgeSeedIsReused(t, 0)
+	// Given a fixed clock and a stored token 3,600 seconds old
+	f := edgeNewFixture(t)
+	f.edgeFixedClock(edgeNow)
+	seeded := shimRandomToken(t)
+	f.edgeSeedStored(edgeRepo, edgeNow-3600, seeded)
+	// When a call runs
+	res := f.run("api", "user")
+	// Then the helper ran once, gh got the new token, stderr is empty and the
+	// file holds the new token
+	if res.exit != 0 {
+		t.Fatalf("exit %d, stderr %q", res.exit, res.stderr)
+	}
+	if n := len(f.edgeHelperCalls()); n != 1 {
+		t.Errorf("the helper ran %d times, want 1", n)
+	}
+	if got := f.edgeGHEnv()["GH_TOKEN"]; got != f.token {
+		t.Errorf("GH_TOKEN = %q, want the new token %q (seeded %q)", got, f.token, seeded)
+	}
+	if res.stderr != "" {
+		t.Errorf("stderr should be empty, got %q", res.stderr)
+	}
+	if got := f.edgeStoredFields(edgeRepo)[2]; got != f.token {
+		t.Errorf("stored token = %q, want the new one %q", got, f.token)
+	}
+}
+
+// TP-S29 (R-16 "No fallback", R-12): an expired token never reaches gh, whatever
+// the mint then does.
+func TestShimEdge_S29_AnExpiredTokenIsNoFallbackForAFailedMint(t *testing.T) {
+	// Control: the same seed 60 seconds old is reused, with the same failing helper
+	edgeSeedIsReused(t, 1)
+	// Given an expired stored token and a helper that exits non-zero
+	f := edgeNewFixture(t)
+	f.edgeFixedClock(edgeNow)
+	f.edgeHelperPrints("", "", 1)
+	seeded := shimRandomToken(t)
+	f.edgeSeedStored(edgeRepo, edgeNow-3600, seeded)
+	// When a call runs
+	res := f.run("api", "user")
+	// Then gh does not start, the class and the record are mint-failed, and the
+	// seeded token is in no output
+	f.edgeAssertClass(res, "mint-failed")
+	f.edgeAssertRecord(edgeRepo, "mint-failed")
+	if n := len(f.edgeHelperCalls()); n != 1 {
+		t.Errorf("the helper ran %d times, want 1", n)
+	}
+	if strings.Contains(res.stdout, seeded) || strings.Contains(res.stderr, seeded) {
+		t.Errorf("the seeded token reached the output: stdout %q stderr %q", res.stdout, res.stderr)
+	}
+}
+
+// TP-S30 (R-16, R-18): each repository has its own stored token.
+func TestShimEdge_S30_EachRepositoryUsesItsOwnStoredToken(t *testing.T) {
+	// Given two clones of two repositories and a helper whose token names its argument
+	f := edgeNewFixture(t)
+	prefix := shimRandomToken(t)
+	f.edgeInstallHelper("printf '%s\\n' " + edgeQuote(prefix+"@") + "\"$3\"")
+	const repoB = "otherowner/otherrepo"
+	cloneB := f.newClone("clone-b", "https://github.com/"+repoB)
+	// When calls run in A, B, A, B
+	for i, c := range []struct{ repo, dir string }{{edgeRepo, f.clone}, {repoB, cloneB}, {edgeRepo, f.clone}, {repoB, cloneB}} {
+		f.startHarness(c.dir)
+		if res := f.run("api", "user"); res.exit != 0 {
+			t.Fatalf("call %d (%s): exit %d, stderr %q", i+1, c.repo, res.exit, res.stderr)
+		}
+		// Then each call handed over its own repository's token
+		if got := f.edgeGHEnv()["GH_TOKEN"]; got != prefix+"@"+c.repo {
+			t.Errorf("call %d: GH_TOKEN = %q, want the token of %s", i+1, got, c.repo)
+		}
+	}
+	// And the helper ran twice and two files exist
+	if calls := f.edgeHelperCalls(); len(calls) != 2 {
+		t.Errorf("the helper ran %d times, want 2: %q", len(calls), calls)
+	}
+	entries, err := os.ReadDir(f.edgeStoreDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := "fixowner+fixrepo otherowner+otherrepo"; strings.Join(names, " ") != want {
+		t.Errorf("stored files = %q, want %q", names, want)
+	}
+}
+
+// TP-S31 (R-16 "Store"): a store that fails is reported once, the call goes on
+// with the minted token, and no file keeps it.
+func TestShimEdge_S31_AFailedStoreWarnsOnceAndLeavesNoCopy(t *testing.T) {
+	// Given nothing stored and a failing mv first on PATH
+	f := edgeNewFixture(t)
+	mvLog := filepath.Join(f.fx, "edge-mv.calls")
+	edgeWriteScript(t, filepath.Join(f.bin, "mv"), "echo run >> "+edgeQuote(mvLog)+"\nexit 1\n")
+	// When a call runs
+	res := f.run("api", "user")
+	// Then it exits 0 with one store line, without the token
+	if len(edgeReadLines(mvLog)) == 0 {
+		t.Fatalf("precondition: the failing mv did not run; stderr %q", res.stderr)
+	}
+	if res.exit != 0 {
+		t.Errorf("exit = %d, want 0; stderr %q", res.exit, res.stderr)
+	}
+	if n := len(edgeLinesWithPrefix(res.stderr, "gh shim: store:")); n != 1 {
+		t.Errorf("want exactly one stderr line beginning `gh shim: store:`, got %d in %q", n, res.stderr)
+	}
+	if strings.Contains(res.stderr, f.token) || strings.Contains(res.stdout, f.token) {
+		t.Errorf("the token is in the shim's output: stdout %q stderr %q", res.stdout, res.stderr)
+	}
+	// And gh got the minted token, and no file under the test root holds it
+	if got := f.edgeGHEnv()["GH_TOKEN"]; got != f.token {
+		t.Errorf("GH_TOKEN = %q, want the minted token", got)
+	}
+	if hits := shimScanTree(t, f.root, f.token); len(hits) != 0 {
+		t.Errorf("files under the test root hold the token: %v", hits)
+	}
+}
+
+// TP-S32 (R-11): an auth refusal names the stored file and how to remove it; an
+// extension refusal does not.
+func TestShimEdge_S32_AuthRefusalNamesTheStoredFile(t *testing.T) {
+	// Control: the seed helper's file is one the shim reuses
+	edgeSeedIsReused(t, 0)
+	// Given a stored token
+	f := edgeNewFixture(t)
+	seeded := shimRandomToken(t)
+	path := f.edgeSeedStored(edgeRepo, time.Now().Unix()-60, seeded)
+	phrases := []string{"rm -f -- '" + path + "'", "live token", "do not open or print"}
+	// When `gh auth token` and `gh extension install o/r` run
+	auth := f.run("auth", "token")
+	ext := f.run("extension", "install", "o/r")
+	// Then both are refused, with no helper call and no gh
+	f.edgeAssertClass(auth, "refused")
+	f.edgeAssertClass(ext, "refused")
+	f.edgeExpectNoHelperCall()
+	// And the auth line holds the three phrases, the extension line none
+	authLine := edgeLinesWithPrefix(auth.stderr, "gh shim: refused:")
+	extLine := edgeLinesWithPrefix(ext.stderr, "gh shim: refused:")
+	if len(authLine) != 1 || len(extLine) != 1 {
+		t.Fatalf("want one refusal line each, got auth %q and extension %q", auth.stderr, ext.stderr)
+	}
+	for _, p := range phrases {
+		if !strings.Contains(authLine[0], p) {
+			t.Errorf("auth refusal line lacks %q: %q", p, authLine[0])
+		}
+		if strings.Contains(ext.stderr, p) {
+			t.Errorf("extension refusal holds %q: %q", p, ext.stderr)
+		}
+	}
+	// And neither output holds the token
+	for name, res := range map[string]shimResult{"auth": auth, "extension": ext} {
+		if strings.Contains(res.stdout, seeded) || strings.Contains(res.stderr, seeded) {
+			t.Errorf("%s: the stored token is in the output: stdout %q stderr %q", name, res.stdout, res.stderr)
+		}
+	}
+}
+
+// TP-S33 (R-23): ten calls that all mint, past the line, print one warning.
+func TestShimEdge_S33_TenConcurrentMintingCallsPrintOneWarning(t *testing.T) {
+	const calls, seededLines = 10, 190
+	// Given nothing stored, 190 minted lines, and a helper that waits until all
+	// ten runs have started, so that no call can reuse another's token
+	f := edgeNewFixture(t)
+	f.edgeSeedMinted(seededLines)
+	started := filepath.Join(f.fx, "edge-barrier")
+	if err := os.Mkdir(started, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("required tool sleep is not installed: %v", err)
+	}
+	edgeWriteScript(t, filepath.Join(f.bin, "sigil-helper"),
+		": > "+edgeQuote(started)+"/$$\ni=0\nwhile :; do\n"+
+			"  set -- "+edgeQuote(started)+"/*\n"+
+			"  [ $# -ge "+strconv.Itoa(calls)+" ] && break\n"+
+			"  i=$((i+1)); [ $i -gt 1200 ] && { echo edge-barrier-deadline >&2; exit 1; }\n"+
+			"  "+edgeQuote(sleep)+" 0.05\ndone\n"+
+			"printf '%s\\n' "+edgeQuote(f.token)+"\n")
+	day := edgeToday()
+	// When ten calls run at once
+	results := make([]shimResult, calls)
+	errs := make([]error, calls)
+	var wg sync.WaitGroup
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = f.runErr("api", "user")
+		}(i)
+	}
+	wg.Wait()
+	edgeSameDay(t, day)
+	// Then all exit 0 and the helper ran ten times
+	warnings := 0
+	for i := range results {
+		if errs[i] != nil || results[i].exit != 0 {
+			t.Fatalf("call %d: err %v, exit %d, stderr %q", i+1, errs[i], results[i].exit, results[i].stderr)
+		}
+		warnings += len(edgeLinesWithPrefix(results[i].stderr, "gh shim: volume warning:"))
+	}
+	runs, err := os.ReadDir(started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != calls {
+		t.Errorf("the helper ran %d times, want %d", len(runs), calls)
+	}
+	// And the record holds ten new minted lines
+	recs := f.edgeReadRecords()
+	if len(recs) != seededLines+calls {
+		t.Fatalf("record holds %d lines, want the %d seeded and %d new", len(recs), seededLines, calls)
+	}
+	for _, r := range recs[seededLines:] {
+		f.edgeCheckRecord(r, edgeRepo, "minted")
+	}
+	// And one warning printed and the marker is one well-formed line
+	if warnings != 1 {
+		t.Errorf("%d volume warnings printed, want 1", warnings)
+	}
+	mlines := edgeReadLines(f.edgeMarkerPath())
+	if len(mlines) != 1 {
+		t.Fatalf("marker should hold one line, got %q", mlines)
+	}
+	fields := strings.Split(mlines[0], "\t")
+	if len(fields) != 2 || fields[0] == "" {
+		t.Fatalf("marker line = %q, want <creation time> TAB <N>", mlines[0])
+	}
+	if n, err := strconv.Atoi(fields[1]); err != nil || n <= seededLines || n > seededLines+calls {
+		t.Errorf("marker N = %q, want a count from %d to %d", fields[1], seededLines+1, seededLines+calls)
 	}
 }

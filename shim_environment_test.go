@@ -17,7 +17,8 @@ var (
 )
 
 // shimAssignedNames returns the lower-case variable names the tracked script
-// assigns, read from its non-comment lines.
+// assigns, read from its non-comment lines. An awk `-v name=` is awk's own
+// variable, not the shell's, as in the check command's scan.
 func shimAssignedNames(t *testing.T) []string {
 	t.Helper()
 	seen := map[string]bool{}
@@ -26,7 +27,9 @@ func shimAssignedNames(t *testing.T) []string {
 			continue
 		}
 		for _, m := range shimAssignedNameRe.FindAllStringSubmatch(line, -1) {
-			seen[m[1]] = true
+			if !strings.Contains(line, "-v "+m[1]+"=") {
+				seen[m[1]] = true
+			}
 		}
 		for _, m := range shimForNameRe.FindAllStringSubmatch(line, -1) {
 			seen[m[1]] = true
@@ -157,6 +160,7 @@ func TestShim_R13_HelperEnvironment_DebugAndAPIURLAreScrubbed(t *testing.T) {
 		}
 	}
 
+	f.dropStored()
 	f.shim = f.editedCopy("no-helper-env-scrub", [2]string{" GODEBUG SIGIL_GITHUB_API_URL", ""})
 	if c := f.run("api", "user"); c.exit != 0 {
 		t.Fatalf("control copy exit %d, stderr=%q", c.exit, c.stderr)

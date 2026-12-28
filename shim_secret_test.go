@@ -13,6 +13,7 @@ package main_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -56,38 +57,85 @@ func TestShim_R14_TokenNotInArgvOrShimOutput(t *testing.T) {
 		t.Errorf("the token is on the shim's stderr")
 	}
 
+	// The same on a reusing call.
+	res = f.mustRun()
+	if got := f.ghEnv()["GH_TOKEN"]; got != f.token || len(f.helperCalls()) != 1 {
+		t.Fatalf("the second call did not reuse (GH_TOKEN=%q, %d mints); the scan below would be vacuous", got, len(f.helperCalls()))
+	}
+	if strings.Contains(res.stdout+res.stderr, f.token) {
+		t.Errorf("a reusing call printed the token")
+	}
+	// Control for the reusing path: a copy whose load also writes the file's
+	// line to stderr.
+	f.shim = f.editedCopy("load-leak",
+		[2]string{"print f[3]\n", "print line > \"/dev/stderr\"\n      print f[3]\n"},
+		[2]string{`"$_sgs_cache_file" 2>/dev/null)`, `"$_sgs_cache_file")`})
+	if c := f.run("api", "user"); !strings.Contains(c.stderr, f.token) || len(f.helperCalls()) != 1 {
+		t.Errorf("the reusing control should show the token on stderr, got %q", c.stderr)
+	}
+
 	// Control: copies that print the token on stdout, then on stderr.
+	f.dropStored()
 	tok := `"$` + shimTokenVar + `"`
 	f.shim = f.editedCopy("stdout-leak", [2]string{shimHandoffLine, "printf '%s\\n' " + tok + "\n" + shimHandoffLine})
 	if c := f.run("api", "user"); !strings.Contains(c.stdout, f.token) {
 		t.Errorf("the stdout control should show the token on stdout, got %q", c.stdout)
 	}
+	f.dropStored()
 	f.shim = f.editedCopy("stderr-leak", [2]string{shimHandoffLine, "printf '%s\\n' " + tok + " >&2\n" + shimHandoffLine})
 	if c := f.run("api", "user"); !strings.Contains(c.stderr, f.token) {
 		t.Errorf("the stderr control should show the token on stderr, got %q", c.stderr)
 	}
 }
 
-// R-14, S9: after a call no file under the test's temporary root holds the
-// token, with TMPDIR set inside that root. The same scan finds a token the test
-// plants under TMPDIR.
-func TestShim_R14_NoFileHoldsTheToken(t *testing.T) {
+// R-14, S9: after a minting and after a reusing call, exactly one file under the
+// test's temporary root holds the token, with TMPDIR set inside that root: the
+// stored-token file. The same scan finds a token the test plants under TMPDIR.
+func TestShim_R14_OnlyTheStoredFileHoldsTheToken(t *testing.T) {
 	f := newShimFixture(t)
-	if res := f.run("api", "user"); res.exit != 0 {
-		t.Fatalf("exit %d, stderr=%q", res.exit, res.stderr)
+	for _, kind := range []string{"minting", "reusing"} {
+		f.mustRun()
+		if got := f.ghEnv()["GH_TOKEN"]; got != f.token {
+			t.Fatalf("the %s call did not hand the token over (GH_TOKEN=%q)", kind, got)
+		}
+		if hits := shimScanTree(t, f.root, f.token); len(hits) != 1 || hits[0] != f.storedPath(shimOwnRepo) {
+			t.Errorf("after a %s call the token should be in the stored file alone, found %q", kind, hits)
+		}
 	}
-	if got := f.ghEnv()["GH_TOKEN"]; got != f.token {
-		t.Fatalf("the call did not hand the token over (GH_TOKEN=%q)", got)
-	}
-	if hits := shimScanTree(t, f.root, f.token); len(hits) != 0 {
-		t.Errorf("the token was written to %q", hits)
+	if n := len(f.helperCalls()); n != 1 {
+		t.Fatalf("the second call should reuse, helper ran %d times", n)
 	}
 	planted := filepath.Join(f.tmp, "planted")
 	if err := os.WriteFile(planted, []byte("x "+f.token+" x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if hits := shimScanTree(t, f.root, f.token); len(hits) != 1 || hits[0] != planted {
-		t.Errorf("the control scan should find exactly the planted file, found %q", hits)
+	if hits := shimScanTree(t, f.root, f.token); len(hits) != 2 {
+		t.Errorf("the control scan should find the planted file too, found %q", hits)
+	}
+}
+
+// R-14: the token is an argument to the shell's own printf only. A recording
+// program named printf, first on PATH, is not run by a minting call.
+func TestShim_R14_AMintingCallDoesNotRunPrintfFromPath(t *testing.T) {
+	f := newShimFixture(t)
+	ran := filepath.Join(f.fx, "printf.ran")
+	// The fakes call printf too, so record only the shim's own process tree
+	// calls that carry the token.
+	real := filepath.Join(f.bin, "printf")
+	shimWriteExec(t, real, "case \"$*\" in *"+f.token+"*) echo run >> '"+ran+"' ;; esac\n")
+	f.setHelper("echo " + f.token)
+	f.mustRun()
+	if _, err := os.Stat(f.storedPath(shimOwnRepo)); err != nil {
+		t.Fatalf("the call should have stored the token: %v", err)
+	}
+	if got := shimReadLines(ran); len(got) != 0 {
+		t.Errorf("the token was passed to the printf program on PATH %d time(s)", len(got))
+	}
+	if err := exec.Command(real, f.token).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := shimReadLines(ran); len(got) != 1 {
+		t.Errorf("control: the program run by its path should record the call, got %q", got)
 	}
 }
 
@@ -107,6 +155,15 @@ func TestShim_R14_InheritedExportOfTheTokenVariable(t *testing.T) {
 	if _, ok := f.helperEnv()[shimTokenVar]; ok {
 		t.Errorf("the inherited export must not reach the helper, which starts before the capture")
 	}
+
+	f.mustRun()
+	if names := shimNamesHolding(f.ghEnv(), f.token); strings.Join(names, ",") != "GH_TOKEN" {
+		t.Errorf("on a reusing call the token should be only in GH_TOKEN, found it under %q", names)
+	}
+	if n := len(f.helperCalls()); n != 1 {
+		t.Fatalf("the second call should reuse, helper ran %d times", n)
+	}
+	f.dropStored()
 
 	f.shim = f.editedCopy("no-token-var-unset", [2]string{"unset " + shimTokenVar + "\n", ""})
 	if c := f.run("api", "user"); c.exit != 0 {
@@ -136,6 +193,7 @@ func TestShim_R13_Xtrace_HelperSecretNotOnStderr(t *testing.T) {
 	if strings.Contains(res.stderr, secret) {
 		t.Errorf("the helper's secret reached the shim's stderr under SHELLOPTS=xtrace")
 	}
+	f.dropStored()
 	f.shim = f.editedCopy("no-first-statement", [2]string{"#!/bin/sh\n" + shimFirstStmt, "#!/bin/sh\n"})
 	ctl := f.run("api", "user")
 	if !strings.Contains(ctl.stderr, secret) {
@@ -158,6 +216,13 @@ func TestShim_R14_Xtrace_TokenNotOnStderr(t *testing.T) {
 	if strings.Contains(res.stderr, f.token) {
 		t.Errorf("the token reached the shim's stderr under SHELLOPTS=xtrace")
 	}
+	if reused := f.mustRun(); strings.Contains(reused.stderr, f.token) {
+		t.Errorf("the token reached stderr on a reusing call under SHELLOPTS=xtrace")
+	}
+	if n := len(f.helperCalls()); n != 1 {
+		t.Fatalf("the second call should reuse, helper ran %d times", n)
+	}
+	f.dropStored()
 	f.shim = f.editedCopy("no-first-statement", [2]string{"#!/bin/sh\n" + shimFirstStmt, "#!/bin/sh\n"})
 	ctl := f.run("api", "user")
 	if !strings.Contains(ctl.stderr, f.token) {
@@ -181,6 +246,14 @@ func TestShim_R14_Allexport_TokenOnlyAsGHToken(t *testing.T) {
 	if names := shimNamesHolding(f.ghEnv(), f.token); strings.Join(names, ",") != "GH_TOKEN" {
 		t.Errorf("the fake gh should hold the token only as GH_TOKEN, found it under %q", names)
 	}
+	f.mustRun()
+	if names := shimNamesHolding(f.ghEnv(), f.token); strings.Join(names, ",") != "GH_TOKEN" {
+		t.Errorf("on a reusing call the token should be only in GH_TOKEN, found it under %q", names)
+	}
+	if n := len(f.helperCalls()); n != 1 {
+		t.Fatalf("the second call should reuse, helper ran %d times", n)
+	}
+	f.dropStored()
 	f.shim = f.editedCopy("no-plus-a", [2]string{"#!/bin/sh\n" + shimFirstStmt, "#!/bin/sh\nset +x +v\n"})
 	if c := f.run("api", "user"); c.exit != 0 {
 		t.Fatalf("control copy exit %d, stderr=%q", c.exit, c.stderr)

@@ -75,7 +75,7 @@ password=<token>
 
 ## Where things live
 
-The cached token is the only credential Sigil writes to disk. This is where each piece sits and how they connect.
+The cached token is the only credential `sigil` itself writes to disk. The `gh` shim, if you use it, also keeps a landing token there ([Where the token is kept](#where-the-token-is-kept)). This is where each piece sits and how they connect.
 
 ```mermaid
 flowchart TB
@@ -114,11 +114,12 @@ flowchart TB
 | App private key | A dedicated 1Password vault, and Sigil's memory during a mint. Sigil never writes it to disk. | Until you rotate it | Mint tokens for every installation of the App |
 | Service-account token | Wherever your wrapper reads it from (the macOS Keychain on my machine), then the `sigil` process's environment. The config has no field for it. | Until it expires or you revoke it | Read that one vault |
 | Installation token | `~/.cache/sigil`, as one `0600` file per installation in a `0700` directory, and stdout on its way to git | One hour, served from the cache for up to about 55 minutes | Everything the App was granted on that installation |
+| Landing token kept by the `gh` shim, if you use it | `~/.cache/sigil/gh-shim`, as one `0600` file per repository in a `0700` directory, and the real `gh`'s environment | One hour, reused by the shim for 50 minutes | Write to that one repository, as `token --landing` grants |
 | Config | `~/.config/sigil/config.toml` | Until you change it | Nothing. It holds an `op://` reference, the App ID and the owner map, and no secrets |
 
 ## What it protects and what it doesn't
 
-The design is aimed at leaks. Sigil never writes the App key to disk, so it won't turn up in a backup. An installation token expires within the hour, though until then a leaked one is worth everything it was granted. The one standing secret on the machine is the service-account token, which reads one vault, and you can revoke it without touching the App key. A cached token doesn't need the service-account token, so revoking that doesn't stop Sigil serving a cached token. To cut Sigil off fully, also empty `~/.cache/sigil`, and a token already handed out stays valid at GitHub until it expires, up to an hour.
+The design is aimed at leaks. Sigil never writes the App key to disk, so it won't turn up in a backup. An installation token expires within the hour, though until then a leaked one is worth everything it was granted. The one standing secret on the machine is the service-account token, which reads one vault, and you can revoke it without touching the App key. A cached token doesn't need the service-account token, so revoking that doesn't stop Sigil serving a cached token. To cut Sigil off fully, also empty `~/.cache/sigil` (the `gh` shim's `gh-shim` directory inside it included), and a token already handed out stays valid at GitHub until it expires, up to an hour.
 
 It doesn't stop something running as your user on the same machine. Any such process can do what git does: write three lines to `sigil-helper` and get a token for any owner in your config. It can also read the cache file, because `0600` only keeps out other users. And if your wrapper reads the service-account token without a prompt, that process can run the same command and read the App key itself. Narrowing git's token would limit what a leaked token can do, and it wouldn't change anything for a process that can ask for another one. Keeping the App key out of reach of your agents takes a separate OS user or host, and the last two under [Other tools](#other-tools) are built around holding it somewhere else.
 
@@ -203,19 +204,23 @@ You need a 1Password plan with service accounts and Go 1.26.12 or newer.
 
 ### Optional: the `gh` shim for agent sessions
 
-`gh` on its own uses whatever login it holds. The shim is a replacement `gh` for agent sessions: it finds the repository the session is working in, mints a landing token for that repository only (`sigil-helper token --landing <owner>/<repo>`), and runs the real `gh` with that token in that one process's environment. It is `shim/gh` in this repository, a POSIX `sh` script, and nothing installs it for you. A Claude Code `SessionStart` hook puts it first on `PATH`. This is task #4741 in the maintainer's tracker.
+`gh` on its own uses whatever login it holds. The shim is a replacement `gh` for agent sessions: it finds the repository the session is working in, takes a landing token for that repository only (the one it stored less than 50 minutes ago, or a new one from `sigil-helper token --landing <owner>/<repo>`), and runs the real `gh` with that token in that one process's environment. It is `shim/gh` in this repository, a POSIX `sh` script, and nothing installs it for you. A Claude Code `SessionStart` hook puts it first on `PATH`. This is task #4741 in the maintainer's tracker.
 
-**What it can take down.** Once the hook entry below is in place, every Claude Code session on the Mac that runs it, in every repository, lead and dispatched alike, gets the shim first on `PATH` for its Bash calls, so `gh` found by name there is the shim (the exceptions are listed below). Outside a clone whose `origin` is an `https://github.com/<owner>/<repo>` URL that your App and config cover, `gh` fails with a `gh shim:` line. The same goes for any call where the mint fails. The shim runs `gh` with its own config directory (`~/.config/sigil/gh`) and data directory (`~/.local/share/sigil/gh-data`), so a call that goes through it never uses your stored `gh` login. Every such call also mints, which reads 1Password, and git shares that daily limit: once it is used up, `gh` stops, and git stops when its cached tokens run out. No hook runs at your own terminal and no shell start-up file is edited, so `gh` there is unchanged.
+**What it can take down.** Once the hook entry below is in place, every Claude Code session on the Mac that runs it, in every repository, lead and dispatched alike, gets the shim first on `PATH` for its Bash calls, so `gh` found by name there is the shim (the exceptions are listed below). Outside a clone whose `origin` is an `https://github.com/<owner>/<repo>` URL that your App and config cover, `gh` fails with a `gh shim:` line. The same goes for any call that has to mint and can't. The shim runs `gh` with its own config directory (`~/.config/sigil/gh`) and data directory (`~/.local/share/sigil/gh-data`), so a call that goes through it never uses your stored `gh` login. A mint reads 1Password, and git shares that daily limit: once it is used up, `gh` stops when its stored tokens run out, and git when its cached ones do. The shim mints at most about once in 50 minutes for each repository in use, except that calls which start together with nothing stored can each mint, and that while storing the token keeps failing, every call mints. No hook runs at your own terminal and no shell start-up file is edited, so `gh` there is unchanged.
 
 **What it does not do.** The shim is a default path, not a boundary: a session can still ask Sigil directly for a wider token ([What it protects and what it doesn't](#what-it-protects-and-what-it-doesnt)). A session or command that misses the shim runs the real `gh`, on your own login while you have one, and **nothing reports it**: no error, no warning and no line in the record. Once you have removed that login (`gh auth logout`), a missed call fails for want of a login instead. Known and possible ways to miss:
 
 - A hook command gets the real `gh` (measured with a stand-in shim).
-- A command that runs `gh` through a login shell (`bash -lc`, `zsh -lc`) skips the shim. Measured on my Mac with a stand-in shim: the start-up files put Homebrew first, so both resolved the real `gh`, while a direct call, `sh -c`, `bash -c` and `zsh -c` got the shim.
+- A command that runs `gh` through a login shell (`bash -lc`, `zsh -lc`) gets the real `gh`: on my Mac the start-up files put Homebrew first, while a direct call, `sh -c`, `bash -c` and `zsh -c` got the shim.
+- A status-line command and an MCP stdio server get the real `gh`.
+- A session whose repository sets `disableAllHooks` in its own settings gets the real `gh`, because the hook is stopped. A cloned repository can carry that setting.
 - A command that calls the real `gh` by its absolute path skips the shim.
 - A shim that is not executable is passed over and the real `gh` runs (measured with mode 644). A renamed shim is passed over the same way (inferred).
 - A session started before the entry was added keeps its old `PATH`.
 - A `--bare` session skips hooks (from `claude --help`, not run).
-- Not measured: a failing hook, `disableAllHooks` (possibly set by a cloned repository's own settings), a `--no-session-persistence` session, an entry lost from the settings file, a session that doesn't read your user-level settings (`--settings`, `--setting-sources`, `CLAUDE_CONFIG_DIR`), a headless `-p` session, a Claude Code upgrade that changes how hooks or `CLAUDE_ENV_FILE` work, a later `PATH` change that puts another `gh` first, a missing shim directory, and `gh` run by the status line, an MCP server or a slash-command shell block.
+- Not measured: a `--no-session-persistence` session, an entry lost from the settings file, a session that doesn't read your user-level settings (`--settings`, `--setting-sources`, `CLAUDE_CONFIG_DIR`), a Claude Code upgrade that changes how hooks or `CLAUDE_ENV_FILE` work, a later `PATH` change that puts another `gh` first, and a missing shim directory.
+
+These do get the shim: `claude -p`, `-w`, `--bg` and `--resume` sessions, a session after `/clear` or `/compact`, `!` commands and slash-command shell blocks. A hook that exits 1 after writing its line still applies. Measured 2026-12-28 on Claude Code 2.1.358, apart from the items that say otherwise.
 
 #### Setup
 
@@ -228,7 +233,7 @@ You need a 1Password plan with service accounts and Go 1.26.12 or newer.
    cat ~/.config/sigil/gh-real-path    # one absolute path to the gh binary, not an alias or a function
    ```
 
-   **It must be a real binary, not a wrapper that calls `gh` from `PATH`.** The shim refuses a path that is its own file, by path or by file identity. It can't see through a wrapper: a script that runs `gh` from `PATH` finds the shim again, and each pass mints another token and spends the 1Password rate limit. That limit is documented, not checked.
+   **It must be a real binary, not a wrapper that calls `gh` from `PATH`.** The shim refuses a path that is its own file, by path or by file identity. It can't see through a wrapper: a script that runs `gh` from `PATH` finds the shim again and never reaches `gh`, and any pass with no usable stored token mints another one and spends the 1Password rate limit. That limit is documented, not checked.
 
 3. **Place the shim by a temporary name, then rename it onto `gh`.** The rename means a session never finds a half-written `gh`:
 
@@ -255,8 +260,8 @@ You need a 1Password plan with service accounts and Go 1.26.12 or newer.
 5. **Verify**, from a newly started session, with no `PATH` set by hand.
    - As its first Bash command, `command -v gh` prints the shim path, and the session's env file, under `~/.claude/session-env/`, holds the line naming the shim directory. In your own terminal it prints the real `gh`.
    - `cmp shim/gh ~/.local/share/sigil/gh-shim-bin/gh` exits 0, so what is deployed is the tracked script.
-   - `gh api repos/<owner>/<repo>` from inside a covered clone returns, and adds a line to today's record.
-   - `shim/check-gh-shim <owner>/<repo> <clone-path>` passes. Run it by its absolute path from inside a clone of a *different* repository: `<owner>/<repo>` is the session's own repository, and `<clone-path>` is that other clone. Record the pass with the checkout's `git rev-parse HEAD`, which [a fault in the shim alone](#a-fault-in-the-shim-alone) needs.
+   - `gh api repos/<owner>/<repo>` from inside a covered clone returns, and adds a line to today's record. A second call within 50 minutes adds a `reused` line.
+   - `shim/check-gh-shim <owner>/<repo> <clone-path>` passes. Run it by its absolute path from inside a clone of a *different* repository: `<owner>/<repo>` is the session's own repository, and `<clone-path>` is that other clone. It deletes that repository's stored token first, so that the shim has to mint. Record the pass with the checkout's `git rev-parse HEAD`, which [a fault in the shim alone](#a-fault-in-the-shim-alone) needs.
 
 #### Deploy order
 
@@ -283,7 +288,7 @@ If the parse or the comparison fails after the rename, make another one-entry ed
 
 1. **Remove the hook entry first**, by the guarded edit. New sessions get the real `gh`. An older session you resume may keep the shim until step 3 removes it (inferred, not run).
 2. **Leave the shim directory in place** until every session started before the removal has ended. A running session keeps the `PATH` line, and there is no switch that reaches it. Read the running Claude Code processes' start times (for example `ps -axo pid,lstart,command | grep '[c]laude'`, which can also match things that aren't sessions), check none is earlier than the removal, and record that.
-3. Remove the shim: `rm ~/.local/share/sigil/gh-shim-bin/gh`, then the directory.
+3. Remove the shim: `rm ~/.local/share/sigil/gh-shim-bin/gh`, then the directory. Then remove the stored tokens: `rm -r -- "$HOME/.cache/sigil/gh-shim"`.
 4. If the binary is at fault, restore the prior one: check `shasum -a 256 ~/.local/share/sigil/sigil.prev` matches the value you recorded, copy it to a temporary name in `~/.local/bin` and rename that onto `~/.local/bin/sigil`, then check `shasum -a 256 ~/.local/bin/sigil` matches the recorded value again.
 5. In a newly started session, confirm `command -v gh` prints the real `gh`.
 
@@ -295,9 +300,27 @@ If the parse or the comparison fails after the rename, make another one-entry ed
 
 Put back the last committed `shim/gh` that passed `check-gh-shim`, from the commit recorded with that pass. Check that commit out in a worktree (`git worktree add <dir> <commit>`), place `<dir>/shim/gh` as in setup step 3, then run `<dir>/shim/check-gh-shim` by its absolute path, because it compares the deployed shim with its own checkout's HEAD. Unlike a reversal, this reaches every running session at its next `gh` call. Before the first recorded pass there is no such commit, so use the reversal.
 
+#### Where the token is kept
+
+The shim keeps each repository's landing token in one file, `~/.cache/sigil/gh-shim/<owner>+<repo>`, mode `0600` in a `0700` directory: the mint time, the repository and the token. It reuses it for 50 minutes, then mints and replaces it. An expired file stays until the next mint for that repository, and a call killed while writing can leave a `.tmp.<pid>` file beside it. Either token is dead within an hour of its mint.
+
+The shim checks the file's form, age and repository, not where it came from. Anything running as you can write a file it will use.
+
+#### A token GitHub refuses
+
+A refused token stays in use until it is 50 minutes old or its file is removed. That file holds a live token, so don't open or print it. After an HTTP 401 from `gh`, remove it and run the call again:
+
+```bash
+rm -f -- "$HOME/.cache/sigil/gh-shim/<owner>+<repo>"
+```
+
+Replace `<owner>+<repo>` with your repository (`octocat+hello-world`, for example): as written, the command removes nothing and exits 0. Use the double quotes: in single quotes `$HOME` doesn't expand, and the command removes nothing and reports success. A `gh auth` call through the shim is refused, and the refusal line gives the same command with the full path.
+
+A call that waits, such as `gh run watch` or `gh pr checks --watch`, can start with as little as ten minutes left on its token. When it fails that way, run it again.
+
 #### Reading the record
 
-Every call that gets as far as finding the repository adds one tab-separated line to `~/.local/state/sigil/gh-shim/<UTC date>.log`: time, `<owner>/<repo>`, the grant class, the outcome and the mint time in seconds. It holds no token. When a day's mint count nears 70% of an assumed daily read limit, the shim prints a volume warning once and leaves a `<UTC date>.warned` marker in the same directory. One command reads both:
+Every call that gets as far as finding the repository adds one tab-separated line to `~/.local/state/sigil/gh-shim/<UTC date>.log`: time, `<owner>/<repo>`, the grant class, the outcome (`minted`, `reused`, `mint-failed`, `no-repo` or `refused`) and the mint time in seconds, empty when nothing was minted. It holds no token. When a day's mint count nears 70% of an assumed daily read limit, the shim prints a volume warning once and leaves a `<UTC date>.warned` marker in the same directory. One command reads both:
 
 ```bash
 tail -n +1 ~/.local/state/sigil/gh-shim/*.log ~/.local/state/sigil/gh-shim/*.warned
@@ -318,7 +341,7 @@ Anything that reads the key needs `OP_SERVICE_ACCOUNT_TOKEN` in the environment,
 | `sigil-helper` or `sigil-helper get` | The credential-helper path. Reads a request on stdin and writes credentials to stdout |
 | `sigil-helper token <owner>` | Prints a full-permission installation token for that owner, cached. Refuses a pipe or a file as stdout, though `> /dev/null` passes and still mints and caches |
 | `sigil-helper token --rate-limit-only <owner>/<repo>` | Prints a token with `metadata:read` on exactly one public repository, which is enough to raise the REST rate limit and nothing else. GitHub's grant is verified first, and a mismatch revokes the token and errors. A private repository counts as a mismatch. Never cached, and it runs unattended |
-| `sigil-helper token --landing <owner>/<repo>` | Prints a write-capable token for exactly one repository: `contents`, `pull_requests` and `workflows` write, `checks` and `metadata` read. GitHub's grant is verified first, and a mismatch revokes the token and errors. Never cached, and it runs unattended. The `gh` shim calls it |
+| `sigil-helper token --landing <owner>/<repo>` | Prints a write-capable token for exactly one repository: `contents`, `pull_requests` and `workflows` write, `checks` and `metadata` read. GitHub's grant is verified first, and a mismatch revokes the token and errors. `sigil` never caches it, and it runs unattended. The `gh` shim calls it and keeps its own copy for 50 minutes |
 | `sigil-helper doctor` | Checks the config, that the service-account token is set, the key read and a JWT mint without contacting GitHub. Prints the App ID, counts and sizes, and never key or token material |
 | `sigil-helper store` or `erase` | No-ops, because git expects them to exist |
 

@@ -2,8 +2,9 @@ package main_test
 
 // R-9, "That list, reconciled": shimPostCaptureCommands says which names the
 // hijack test covers, and nothing else proves it is complete. The check here
-// derives, from the shim's text, every command name run after the token capture,
-// the names inside the shim functions called there included.
+// derives, from the shim's text, every command name run after R-16's load
+// returns, the names inside the shim functions called there included. It reads
+// the text in order, so both the minting and the reusing paths are covered.
 //
 // It reads text, so it runs on both CI platforms. It is not a shell. It parses
 // the grammar the shim is written in and fails closed on anything else: a
@@ -57,6 +58,7 @@ type shPostCmd struct {
 	line           int
 	fn             string // the shim function holding the command, or ""
 	depth          int    // compound commands and substitutions around it
+	loop           int    // for loops around it
 }
 
 type shPostTok struct {
@@ -72,6 +74,7 @@ type shPostParser struct {
 	peeked  *shPostTok
 	fn      string
 	depth   int
+	loop    int
 	cmds    []shPostCmd
 	defined []string
 }
@@ -431,7 +434,9 @@ func (p *shPostParser) command() {
 			}
 			p.newlines()
 			p.expect("do")
+			p.loop++
 			p.list("done")
+			p.loop--
 			p.expect("done")
 		})
 	case p.is("case"):
@@ -481,7 +486,7 @@ func (p *shPostParser) caseBody() {
 
 // simple reads a simple command, or a function definition.
 func (p *shPostParser) simple() {
-	cmd := shPostCmd{fn: p.fn, depth: p.depth, line: p.line(p.pos)}
+	cmd := shPostCmd{fn: p.fn, depth: p.depth, loop: p.loop, line: p.line(p.pos)}
 	redirected := false
 	for {
 		switch t := p.peek(); t.kind {
@@ -559,29 +564,40 @@ func shPostParse(text string) (p *shPostParser, err error) {
 	return p, nil
 }
 
-// capture returns the index of the first command after the token capture's
-// substitution. The capture is one top-level assignment whose substitution runs
-// sigil-helper and nothing else (shCaptureRe, shared with the R-14 check).
-func (p *shPostParser) capture() (int, error) {
-	after, found := 0, 0
+// anchors finds the two substitutions assigned to the token variable: the load
+// (`command awk` over the stored file) and the capture (sigil-helper alone,
+// shCaptureRe, shared with the R-14 check). Each is exactly one assignment with
+// no command word, outside every function and loop. It returns the index of the
+// first command after the load's substitution and the capture's own commands,
+// which are the one place sigil-helper is not listed.
+func (p *shPostParser) anchors() (after, captureFrom, captureTo int, err error) {
+	loads, captures := 0, 0
 	for _, c := range p.cmds {
 		for _, a := range c.assigns {
 			if !strings.HasPrefix(a.raw, shimTokenVar+"=") || a.from == a.to {
 				continue
 			}
-			if c.fn != "" || c.depth != 0 || len(c.words) != 0 || !shCaptureRe.MatchString(a.raw) {
-				return 0, fmt.Errorf("cannot derive: line %d: the capture is not a top-level assignment running sigil-helper alone", a.line)
+			plain := c.fn == "" && c.loop == 0 && len(c.words) == 0
+			switch {
+			case plain && shimIsLoad(a.raw):
+				after, loads = a.to, loads+1
+			case plain && shCaptureRe.MatchString(a.raw):
+				captureFrom, captureTo, captures = a.from, a.to, captures+1
+			default:
+				return 0, 0, 0, fmt.Errorf("cannot derive: line %d: the token variable takes a substitution that is neither the load nor the capture, or one of them is in a function or a loop", a.line)
 			}
-			after, found = a.to, found+1
 		}
 	}
-	if found != 1 {
-		return 0, fmt.Errorf("cannot derive: expected exactly one token capture, found %d", found)
+	if loads != 1 {
+		return 0, 0, 0, fmt.Errorf("cannot derive: expected exactly one token load, found %d", loads)
 	}
-	return after, nil
+	if captures != 1 {
+		return 0, 0, 0, fmt.Errorf("cannot derive: expected exactly one token capture, found %d", captures)
+	}
+	return after, captureFrom, captureTo, nil
 }
 
-// shimPostCaptureCheck returns the command names run after the token capture,
+// shimPostCaptureCheck returns the command names run after the load returns,
 // sorted, and the violations; no violations means the list is reconciled.
 func shimPostCaptureCheck(text string, listed []string) (derived, violations []string) {
 	p, err := shPostParse(text)
@@ -622,7 +638,7 @@ func shimPostCaptureCheck(text string, listed []string) (derived, violations []s
 			report(c.line, "cannot derive: %q hides what runs from this check", name)
 		}
 	}
-	start, err := p.capture()
+	start, captureFrom, captureTo, err := p.anchors()
 	if err != nil {
 		violations = append(violations, err.Error())
 	}
@@ -631,8 +647,8 @@ func shimPostCaptureCheck(text string, listed []string) (derived, violations []s
 	}
 
 	var queue []shPostCmd
-	for _, c := range p.cmds[start:] {
-		if c.fn == "" {
+	for i := start; i < len(p.cmds); i++ {
+		if c := p.cmds[i]; c.fn == "" && (i < captureFrom || i >= captureTo) {
 			queue = append(queue, c)
 		}
 	}
@@ -699,12 +715,15 @@ func TestShim_R9_PostCaptureList_CoversTheTrackedShim(t *testing.T) {
 	}
 	// A derivation that found nothing would report no violation. record's mkdir is
 	// reached only through record_or_warn and record; export only through command.
-	for _, name := range []string{"command", "mkdir", "export"} {
+	for _, name := range []string{"command", "mkdir", "export", "mv", "rm"} {
 		if !slices.Contains(derived, name) {
 			t.Errorf("the derivation missed %q: %q", name, derived)
 		}
 	}
 }
+
+// The line the shim prints when a store fails.
+const shimStoreFailLine = `command printf 'gh shim: store: `
 
 // An anchor inside record, where the seeds add their line.
 const shimRecordMkdirLine = `    command mkdir -p "$_sgs_dir" || exit 1` + "\n"
@@ -730,7 +749,7 @@ func TestShim_R9_PostCaptureList_RejectsEachSeededCopy(t *testing.T) {
 		{"added inside a parameter expansion", inRecord(`_sgs_x=${_sgs_x-$(command tty)}`), missing("tty")},
 		{"added inside arithmetic", inRecord(`_sgs_x=$((1 + $(command nproc)))`), missing("nproc")},
 		{"added in a subshell", inRecord("( command ln -s a b )"), missing("ln")},
-		{"added in a brace group", inRecord("{ command rm x; }"), missing("rm")},
+		{"added in a brace group", inRecord("{ command cut x; }"), missing("cut")},
 		{"added in a case arm", inRecord("case $1 in x|y) command touch z ;; esac"), missing("touch")},
 		{"added in an if condition", inRecord("if command grep x y; then :; fi"), missing("grep")},
 		{"added after !", inRecord("! command cmp a b"), missing("cmp")},
@@ -745,6 +764,10 @@ func TestShim_R9_PostCaptureList_RejectsEachSeededCopy(t *testing.T) {
 		{"another program started through exec", inRecord("exec cat /dev/null"), `exec of "cat" is not the hand-off`},
 		{"command started through exec", inRecord("exec command cat /dev/null"), `exec of "command" is not the hand-off`},
 		{"a shim function run through command", inRecord(`if command not_regular "$_sgs_file"; then exit 1; fi`), `command skips the shim's own function "not_regular"`},
+		{"added on the failed-store path", [][2]string{{shimStoreFailLine, "command cat /dev/null\n    " + shimStoreFailLine}}, missing("cat")},
+		{"prefix dropped on the failed-store path", [][2]string{{shimStoreFailLine, strings.TrimPrefix(shimStoreFailLine, "command ")}}, bare("printf")},
+		{"added between the load and the capture", [][2]string{{shimCaptureLine, "command cat /dev/null\n  " + shimCaptureLine}}, missing("cat")},
+		{"the helper run after the load outside the capture", inRecord("command sigil-helper token"), missing("sigil-helper")},
 		{"an excluded function name with no definition", [][2]string{{"not_regular() {", "not_regular_2() {"}}, `"not_regular" is excluded as the shim's own function, which it does not define`},
 	} {
 		t.Run(s.name, func(t *testing.T) {
@@ -760,12 +783,12 @@ func TestShim_R9_PostCaptureList_RejectsEachSeededCopy(t *testing.T) {
 	}
 }
 
-// The check is about what runs after the capture: an unlisted command before it
+// The check is about what runs after the load: an unlisted command before it
 // passes. This is the control that shows the check does not reject everything.
 func TestShim_R9_PostCaptureList_IgnoresACommandBeforeTheCapture(t *testing.T) {
 	text := shimEdit(t, shimTrackedText(t), [2]string{shimUnsetLine, shimUnsetLine + "cat /dev/null\n"})
 	if _, v := shimPostCaptureCheck(text, shimPostCaptureCommands); len(v) != 0 {
-		t.Errorf("a command before the capture should pass, got:\n  %s", strings.Join(v, "\n  "))
+		t.Errorf("a command before the load should pass, got:\n  %s", strings.Join(v, "\n  "))
 	}
 }
 
@@ -804,7 +827,9 @@ func TestShim_R9_PostCaptureList_FailsClosedOnWhatItCannotParse(t *testing.T) {
 		{"posix mode turned off", inRecord("set +o posix"), "posix mode"},
 		{"POSIXLY_CORRECT unset before the capture", [][2]string{{shimUnsetLine, shimUnsetLine + "unset POSIXLY_CORRECT\n"}}, "posix mode"},
 		{"the capture inside a for loop", [][2]string{{shimCaptureLine, "for x in 1; do\n" + shimCaptureLine + "done\n"}}, "capture"},
-		{"the capture inside a function", [][2]string{{shimCaptureLine, "f() { " + strings.TrimSuffix(shimCaptureLine, "\n") + "; }\nf\n"}}, "capture"},
+		{"no load", [][2]string{{"_sgs_tok=$(command awk", "_sgs_other=$(command awk"}}, "load"},
+		{"the load inside a loop", [][2]string{{"  if _sgs_tok=$(command awk", "  for x in 1; do :\n  if _sgs_tok=$(command awk"}, {"then _sgs_loaded=1; fi\n", "then _sgs_loaded=1; fi\n  done\n"}}, "load"},
+		{"the capture inside a function", [][2]string{{shimCaptureLine, "f\n"}, {shimUnsetLine, shimUnsetLine + "f() { " + strings.TrimSuffix(shimCaptureLine, "\n") + "; }\n"}}, "capture"},
 	} {
 		t.Run(s.name, func(t *testing.T) {
 			_, v := shimPostCaptureCheck(shimEdit(t, shimTrackedText(t), s.edits...), shimPostCaptureCommands)
